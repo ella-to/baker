@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -35,8 +37,10 @@ const pingTimeout = 2 * time.Second
 
 type containerInfo struct {
 	container *Container
-	domain    string
-	path      string
+	// routes holds every endpoint this container is currently serving, keyed
+	// by Endpoint.getHashKey(). A container may serve several endpoints, and
+	// the set is reconciled on every successful ping.
+	routes    map[string]*Endpoint
 	pingCount int64
 }
 
@@ -299,8 +303,7 @@ func (s *Server) getMiddlewares(endpoint *Endpoint) ([]rule.Middleware, error) {
 
 func (s *Server) pingContainers() {
 	// Snapshot the containers under the read lock, then release it before doing
-	// any network I/O or taking the write lock (which the static re-register and
-	// per-container updates below do).
+	// any network I/O or taking the write lock.
 	s.mu.RLock()
 	dynamic := make([]*Container, 0, len(s.containersMap))
 	static := make([]*Container, 0)
@@ -314,48 +317,47 @@ func (s *Server) pingContainers() {
 	}
 	s.mu.RUnlock()
 
-	// Re-assert static routes (idempotent; updateContainerLocked no-ops when the
-	// domain/path are unchanged).
+	// Re-assert static routes (idempotent).
 	for _, c := range static {
 		s.registerStaticContainer(c)
 	}
 
 	// ping all the dynamic containers concurrently
 	for _, c := range dynamic {
-		url := fmt.Sprintf("http://%s%s", c.Addr, c.ConfigPath)
-
-		go func(c *Container, url string) {
-			ctx, cancel := context.WithTimeout(context.Background(), pingTimeout)
-			defer cancel()
-
-			rc, statusCode, err := s.pingClient.Get(ctx, url)
-			if err != nil {
-				slog.Error("failed to call container config endpoint", "container_id", c.Id, "url", url, "error", err)
-				s.recordPingFailure(c)
-				return
-			}
-			defer rc.Close()
-
-			if statusCode >= 400 {
-				slog.Error("container config endpoint returned an error", "container_id", c.Id, "url", url, "status_code", statusCode)
-				s.recordPingFailure(c)
-				return
-			}
-
-			config, err := s.parseConfig(rc)
-			if err != nil {
-				slog.Error("failed to read container config", "container_id", c.Id, "url", url, "error", err)
-				s.recordPingFailure(c)
-				return
-			}
-
-			s.recordPingSuccess(c.Id)
-
-			for i := range config.Endpoints {
-				s.updateContainer(c, &config.Endpoints[i])
-			}
-		}(c, url)
+		go s.pingContainer(c)
 	}
+}
+
+// pingContainer fetches a container's config and reconciles its routes. Any
+// failure counts towards maxPingFailures.
+func (s *Server) pingContainer(c *Container) {
+	url := fmt.Sprintf("http://%s%s", c.Addr, c.ConfigPath)
+
+	ctx, cancel := context.WithTimeout(context.Background(), pingTimeout)
+	defer cancel()
+
+	rc, statusCode, err := s.pingClient.Get(ctx, url)
+	if err != nil {
+		slog.Error("failed to call container config endpoint", "container_id", c.Id, "url", url, "error", err)
+		s.recordPingFailure(c)
+		return
+	}
+	defer rc.Close()
+
+	if statusCode >= 400 {
+		slog.Error("container config endpoint returned an error", "container_id", c.Id, "url", url, "status_code", statusCode)
+		s.recordPingFailure(c)
+		return
+	}
+
+	config, err := s.parseConfig(rc)
+	if err != nil {
+		slog.Error("failed to read container config", "container_id", c.Id, "url", url, "error", err)
+		s.recordPingFailure(c)
+		return
+	}
+
+	s.applyConfig(c, config.Endpoints)
 }
 
 func (s *Server) parseConfig(rc io.ReadCloser) (*Config, error) {
@@ -388,21 +390,39 @@ func (s *Server) addContainer(container *Container) {
 }
 
 func (s *Server) addContainerLocked(container *Container) {
-	_, ok := s.containersMap[container.Id]
-	if ok {
-		// usually this should not happen, but if it does, we can just
-		// return to avoid unnecessary work
-		slog.Warn("container already exists", "container_id", container.Id)
-		return
+	if cInfo, ok := s.containersMap[container.Id]; ok {
+		if sameContainer(cInfo.container, container) {
+			// Duplicate add (for example a driver resync): nothing to do.
+			return
+		}
+
+		// Same id but a different address or config (container restarted
+		// with a new IP, labels changed, ...): replace it so no traffic is
+		// sent to the stale address.
+		slog.Debug("container changed, replacing", "container_id", container.Id)
+		s.removeContainerLocked(container)
 	}
 
 	s.containersMap[container.Id] = &containerInfo{
 		container: container,
-		domain:    "",
-		path:      "",
+		routes:    make(map[string]*Endpoint),
 	}
 
-	s.registerStaticContainerLocked(container)
+	if container.Meta.Static.Domain != "" {
+		s.registerStaticContainerLocked(container)
+		return
+	}
+
+	// Don't wait a full ping interval to route a freshly started container.
+	go s.pingContainer(container)
+}
+
+func sameContainer(a, b *Container) bool {
+	return a.Addr == b.Addr &&
+		a.ConfigPath == b.ConfigPath &&
+		a.Meta.Static.Domain == b.Meta.Static.Domain &&
+		a.Meta.Static.Path == b.Meta.Static.Path &&
+		maps.Equal(a.Meta.Static.Headers, b.Meta.Static.Headers)
 }
 
 func (s *Server) registerStaticContainer(container *Container) {
@@ -416,26 +436,77 @@ func (s *Server) registerStaticContainerLocked(container *Container) {
 		return
 	}
 
-	s.updateContainerLocked(container, &Endpoint{
+	cInfo, ok := s.containersMap[container.Id]
+	if !ok || cInfo.container != container {
+		return
+	}
+
+	s.syncRoutesLocked(cInfo, []Endpoint{{
 		Domain: container.Meta.Static.Domain,
 		Path:   container.Meta.Static.Path,
 		Rules:  []Rule{},
-	})
+	}})
 }
 
+// updateContainer adds a single route for a container (additive; existing
+// routes are kept).
 func (s *Server) updateContainer(container *Container, endpoint *Endpoint) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.updateContainerLocked(container, endpoint)
-}
 
-func (s *Server) updateContainerLocked(container *Container, endpoint *Endpoint) {
 	cInfo, ok := s.containersMap[container.Id]
-	if ok && cInfo.domain == endpoint.Domain && cInfo.path == endpoint.Path {
-		// if the container is already in the correct domain and path, we don't need to do anything
-		// we can just return to avoid unnecessary work
+	if !ok || cInfo.container != container {
 		return
 	}
+
+	s.addRouteLocked(cInfo, endpoint)
+}
+
+// applyConfig records a successful ping and reconciles the container's routes
+// with the endpoints it just reported.
+func (s *Server) applyConfig(container *Container, endpoints []Endpoint) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cInfo, ok := s.containersMap[container.Id]
+	// The container may have been removed or replaced while the ping was in
+	// flight; its result must not resurrect stale routes.
+	if !ok || cInfo.container != container {
+		return
+	}
+
+	if cInfo.pingCount > maxPingFailures {
+		slog.Info("container is responding again", "container_id", container.Id)
+	}
+	cInfo.pingCount = 0
+
+	s.syncRoutesLocked(cInfo, endpoints)
+}
+
+// syncRoutesLocked makes the container serve exactly the given endpoints:
+// routes that disappeared from the config are dropped, new ones are added and
+// changed ones (e.g. different rules) are updated.
+func (s *Server) syncRoutesLocked(cInfo *containerInfo, endpoints []Endpoint) {
+	desired := make(map[string]struct{}, len(endpoints))
+	for i := range endpoints {
+		desired[endpoints[i].getHashKey()] = struct{}{}
+	}
+
+	for key, endpoint := range cInfo.routes {
+		if _, ok := desired[key]; !ok {
+			s.removeRouteLocked(cInfo, key, endpoint)
+		}
+	}
+
+	for i := range endpoints {
+		endpoint := endpoints[i]
+		s.addRouteLocked(cInfo, &endpoint)
+	}
+}
+
+func (s *Server) addRouteLocked(cInfo *containerInfo, endpoint *Endpoint) {
+	container := cInfo.container
+	key := endpoint.getHashKey()
 
 	paths, ok := s.domainsMap[endpoint.Domain]
 	if !ok {
@@ -445,27 +516,56 @@ func (s *Server) updateContainerLocked(container *Container, endpoint *Endpoint)
 
 	service := paths.Get([]rune(endpoint.Path))
 	if service == nil {
-		service = &Service{
-			Containers: []*Container{container},
-			Endpoint:   endpoint,
-		}
-	} else {
-		// we don't need to check if the container is already in the list, because we already checked that
-		// in the beginning of this function
-		service.Containers = append(service.Containers, container)
+		service = &Service{Endpoint: endpoint}
+		paths.Put([]rune(endpoint.Path), service)
 	}
-	paths.Put([]rune(endpoint.Path), service)
 
-	// One thing to note that cInfo is not nil here
-	// because we have intitalized it during the addContainer call
-	// if it was nil, it should be a panic situation
+	if !slices.ContainsFunc(service.Containers, func(c *Container) bool { return c.Id == container.Id }) {
+		service.Containers = append(service.Containers, container)
+		slog.Debug("container route added", "container_id", container.Id, "domain", endpoint.Domain, "path", endpoint.Path)
+	}
 
-	cInfo.domain = endpoint.Domain
-	cInfo.path = endpoint.Path
+	if !service.Endpoint.equal(endpoint) {
+		service.Endpoint = endpoint
+	}
 
-	slog.Debug("container updated", "container_id", container.Id, "domain", endpoint.Domain, "path", endpoint.Path)
+	cInfo.routes[key] = endpoint
+}
 
-	s.containersMap[container.Id] = cInfo
+func (s *Server) removeRouteLocked(cInfo *containerInfo, key string, endpoint *Endpoint) {
+	delete(cInfo.routes, key)
+
+	paths, ok := s.domainsMap[endpoint.Domain]
+	if !ok {
+		return
+	}
+
+	service := paths.Get([]rune(endpoint.Path))
+	if service == nil {
+		return
+	}
+
+	id := cInfo.container.Id
+	idx := slices.IndexFunc(service.Containers, func(c *Container) bool { return c.Id == id })
+	if idx < 0 {
+		return
+	}
+
+	slog.Debug("container route removed", "container_id", id, "domain", endpoint.Domain, "path", endpoint.Path)
+
+	service.Containers = slices.Delete(service.Containers, idx, idx+1)
+	if len(service.Containers) > 0 {
+		return
+	}
+
+	paths.Del([]rune(endpoint.Path))
+	s.middlewareCacheMap.Delete(key)
+	// Drop the domain entirely once it has no remaining routes, so HasDomain
+	// (used by ACME) does not report stale domains and the map does not retain
+	// empty tries.
+	if paths.Size() == 0 {
+		delete(s.domainsMap, endpoint.Domain)
+	}
 }
 
 func (s *Server) removeContainer(container *Container) {
@@ -474,75 +574,42 @@ func (s *Server) removeContainer(container *Container) {
 	s.removeContainerLocked(container)
 }
 
-// recordPingFailure increments the consecutive failure count for a container
-// and removes it once it crosses maxPingFailures, so dead backends stop
-// receiving traffic even when no driver "remove" event arrives.
+// recordPingFailure increments the consecutive failure count for a container.
+// Once it crosses maxPingFailures the container stops receiving traffic, but it
+// is kept and pinged again: a backend that is slow to boot (common during a
+// redeploy) or temporarily unhealthy is routed again as soon as it answers. Only
+// the driver removes containers for good.
 func (s *Server) recordPingFailure(container *Container) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	cInfo, ok := s.containersMap[container.Id]
-	if !ok {
+	if !ok || cInfo.container != container {
 		return
 	}
 
 	cInfo.pingCount++
-	if cInfo.pingCount > maxPingFailures {
-		slog.Error("container is not responding, removing", "container_id", container.Id, "failures", cInfo.pingCount)
-		s.removeContainerLocked(container)
-	}
-}
-
-// recordPingSuccess resets the failure count after a healthy ping.
-func (s *Server) recordPingSuccess(id string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if cInfo, ok := s.containersMap[id]; ok {
-		cInfo.pingCount = 0
+	if cInfo.pingCount > maxPingFailures && len(cInfo.routes) > 0 {
+		slog.Error("container is not responding, removing its routes", "container_id", container.Id, "failures", cInfo.pingCount)
+		for key, endpoint := range cInfo.routes {
+			s.removeRouteLocked(cInfo, key, endpoint)
+		}
 	}
 }
 
 func (s *Server) removeContainerLocked(container *Container) {
-	containerInfo, ok := s.containersMap[container.Id]
+	cInfo, ok := s.containersMap[container.Id]
 	if !ok {
 		return
+	}
+
+	for key, endpoint := range cInfo.routes {
+		s.removeRouteLocked(cInfo, key, endpoint)
 	}
 
 	delete(s.containersMap, container.Id)
 
 	slog.Debug("container removed", "container_id", container.Id)
-
-	paths, ok := s.domainsMap[containerInfo.domain]
-	if !ok {
-		return
-	}
-
-	service := paths.Get([]rune(containerInfo.path))
-	if service == nil {
-		return
-	}
-
-	for i, c := range service.Containers {
-		if c.Id != container.Id {
-			continue
-		}
-
-		service.Containers = append(service.Containers[:i], service.Containers[i+1:]...)
-		if len(service.Containers) == 0 {
-			paths.Del([]rune(containerInfo.path))
-			s.middlewareCacheMap.Delete(service.Endpoint.getHashKey())
-			// Drop the domain entirely once it has no remaining routes, so
-			// HasDomain (used by ACME) does not report stale domains and the
-			// map does not retain empty tries.
-			if paths.Size() == 0 {
-				delete(s.domainsMap, containerInfo.domain)
-			}
-		} else {
-			paths.Put([]rune(containerInfo.path), service)
-		}
-		break
-	}
 }
 
 func (s *Server) getContainer(domain, path string) (container *Container, endpoint *Endpoint) {

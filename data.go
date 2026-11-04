@@ -1,6 +1,7 @@
 package baker
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/netip"
 	"strings"
@@ -34,6 +35,19 @@ func (e *Endpoint) getHashKey() string {
 	sb.WriteString(e.Path)
 
 	return sb.String()
+}
+
+// equal reports whether two endpoints describe the same route and rules.
+func (e *Endpoint) equal(o *Endpoint) bool {
+	if e.Domain != o.Domain || e.Path != o.Path || len(e.Rules) != len(o.Rules) {
+		return false
+	}
+	for i := range e.Rules {
+		if e.Rules[i].Type != o.Rules[i].Type || !bytes.Equal(e.Rules[i].Args, o.Rules[i].Args) {
+			return false
+		}
+	}
+	return true
 }
 
 type Rule struct {

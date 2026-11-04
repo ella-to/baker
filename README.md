@@ -33,7 +33,7 @@
 | ⚖️ **Load Balancing** | Built-in load balancing across service instances |
 | 🔒 **Auto SSL** | Automatic HTTPS: Let's Encrypt for public domains + local CA certs for `*.localhost` |
 | 🚦 **Rate Limiting** | Configurable rate limiter per domain and path |
-| 📊 **Metrics** | Prometheus metrics available at `/metrics` endpoint |
+| 📊 **Observability** | OpenTelemetry traces, metrics and logs exported over OTLP |
 | 📋 **Static Config** | Support for services without dynamic configuration endpoints |
 | 🔄 **WebSocket** | Full WebSocket proxy support |
 
@@ -53,7 +53,6 @@ services:
       - BAKER_LOG_LEVEL=DEBUG      # Log level: DEBUG, INFO, WARN, ERROR
       - BAKER_BUFFER_SIZE=100      # Event buffer size
       - BAKER_PING_DURATION=2s     # Health check interval
-      - BAKER_METRICS_ADDR=:8089   # Metrics endpoint address
       # OpenTelemetry (service.name/version are set by baker at build time)
       - OTEL_DEPLOYMENT_ENVIRONMENT=dev
       - OTEL_EXPORTER_OTLP_ENDPOINT=localhost:4317
@@ -61,7 +60,7 @@ services:
       - OTEL_TRACES_SAMPLER=parentbased_traceidratio
       - OTEL_TRACES_SAMPLER_ARG=1.0
       - OTEL_METRIC_EXPORT_INTERVAL=15s
-      - ELLA_OTEL_DISABLED=false
+      - ELLA_OTEL_DISABLED=false   # Set to true if no OTLP collector is running
       - ELLA_OTEL_LOGS_ENABLED=true
       - ELLA_OTEL_LOGS_STDOUT=true
       - ELLA_OTEL_LOGS_LEVEL=info
@@ -119,13 +118,19 @@ networks:
 | `BAKER_LOG_LEVEL` | `INFO` | Logging level |
 | `BAKER_BUFFER_SIZE` | `100` | Docker event buffer size |
 | `BAKER_PING_DURATION` | `2s` | Service health check interval |
-| `BAKER_METRICS_ADDR` | `:8089` | Prometheus metrics endpoint |
 
 ### OpenTelemetry Environment Variables
 
 Baker initialises the `ella.to/otel` SDK at startup and **always overrides
 `service.name` (`baker`) and `service.version` (injected at build time)**,
 so setting `OTEL_SERVICE_NAME` or `OTEL_SERVICE_VERSION` has no effect.
+
+Telemetry is **enabled by default** and exported to `localhost:4317`. If no
+OTLP collector is reachable there, baker will repeatedly log errors such as
+`traces export: ... dial tcp [::1]:4317: connect: connection refused`. Either
+point `OTEL_EXPORTER_OTLP_ENDPOINT` at your collector (e.g.
+`otel-collector:4317` on the same Docker network) or disable telemetry with
+`ELLA_OTEL_DISABLED=true`. Boolean values accept `true`/`false`/`1`/`0`, not `YES`/`NO`.
 
 | Variable | Default | Description |
 |----------|---------|-------------|

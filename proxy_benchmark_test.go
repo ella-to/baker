@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,11 +28,13 @@ import (
 // they include connection reuse, header rewriting and body copying, which is
 // what dominates real proxy throughput.
 //
-// Run with (the connect benchmark uses a fixed iteration count so it does not
-// exhaust ephemeral ports):
+// Benchmarks that open many TCP connections (HighConcurrency, WebSocketConnect)
+// can exhaust ephemeral ports on loopback, so run them with a fixed iteration
+// count and in a separate process from the rest:
 //
-//	go test -run '^$' -bench 'BenchmarkProxy' -benchmem -count 6 .
-//	go test -run '^$' -bench 'BenchmarkProxyWebSocketConnect' -benchtime 2000x -count 6 .
+//	go test -run '^$' -bench 'BenchmarkProxy(HTTP(Small|Large|WithRules)|WebSocketEcho)' -benchmem -count 6 .
+//	go test -run '^$' -bench 'BenchmarkProxyHTTPHighConcurrency' -benchtime 20000x -benchmem -count 6 .
+//	go test -run '^$' -bench 'BenchmarkProxyWebSocketConnect' -benchtime 2000x -benchmem -count 6 .
 
 // benchClient returns an HTTP client whose idle pool is large enough that
 // parallel benchmarks reuse connections instead of measuring TCP handshakes.
@@ -56,10 +60,24 @@ func quietLogs(tb testing.TB) {
 // startProxy starts a baker server behind a real TCP listener with a single
 // backend registered statically for domain.
 func startProxy(tb testing.TB, backend http.Handler, domain string) string {
+	url, _ := startProxyCounting(tb, backend, domain)
+	return url
+}
+
+// startProxyCounting is startProxy that also counts the TCP connections baker
+// opens to the backend, which exposes connection pool churn.
+func startProxyCounting(tb testing.TB, backend http.Handler, domain string) (string, *atomic.Int64) {
 	tb.Helper()
 	quietLogs(tb)
 
-	be := httptest.NewServer(backend)
+	var conns atomic.Int64
+	be := httptest.NewUnstartedServer(backend)
+	be.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	be.Start()
 	tb.Cleanup(be.Close)
 
 	srv := baker.NewServer(baker.WithPingDuration(time.Hour))
@@ -72,7 +90,7 @@ func startProxy(tb testing.TB, backend http.Handler, domain string) string {
 
 	front := httptest.NewServer(srv)
 	tb.Cleanup(front.Close)
-	return front.URL
+	return front.URL, &conns
 }
 
 func doGet(b *testing.B, client *http.Client, url, host string) {
@@ -111,13 +129,16 @@ func BenchmarkProxyHTTPSmall(b *testing.B) {
 
 // BenchmarkProxyHTTPHighConcurrency runs many more concurrent clients than
 // CPUs, which stresses the backend connection pool.
+//
+// Reported metric backend-conns/op is the number of new TCP connections baker
+// opened to the backend per request; with a healthy pool it is close to zero.
 func BenchmarkProxyHTTPHighConcurrency(b *testing.B) {
-	url := startProxy(b, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	url, conns := startProxyCounting(b, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("OK"))
 	}), "busy.example.com")
 	client := benchClient(b)
 
-	b.SetParallelism(32) // 32 * GOMAXPROCS goroutines
+	b.SetParallelism(16) // 16 * GOMAXPROCS goroutines
 	b.ReportAllocs()
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
@@ -125,6 +146,7 @@ func BenchmarkProxyHTTPHighConcurrency(b *testing.B) {
 			doGet(b, client, url+"/hello", "busy.example.com")
 		}
 	})
+	b.ReportMetric(float64(conns.Load())/float64(b.N), "backend-conns/op")
 }
 
 // BenchmarkProxyHTTPLarge measures streaming throughput for a 1MiB response.

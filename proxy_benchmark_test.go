@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -25,9 +26,11 @@ import (
 // they include connection reuse, header rewriting and body copying, which is
 // what dominates real proxy throughput.
 //
-// Run with:
+// Run with (the connect benchmark uses a fixed iteration count so it does not
+// exhaust ephemeral ports):
 //
 //	go test -run '^$' -bench 'BenchmarkProxy' -benchmem -count 6 .
+//	go test -run '^$' -bench 'BenchmarkProxyWebSocketConnect' -benchtime 2000x -count 6 .
 
 // benchClient returns an HTTP client whose idle pool is large enough that
 // parallel benchmarks reuse connections instead of measuring TCP handshakes.
@@ -42,10 +45,19 @@ func benchClient(tb testing.TB) *http.Client {
 	return &http.Client{Transport: tr}
 }
 
+// quietLogs silences logging for the duration of a benchmark so log lines do
+// not interleave with (and corrupt) benchmark output.
+func quietLogs(tb testing.TB) {
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.DiscardHandler))
+	tb.Cleanup(func() { slog.SetDefault(prev) })
+}
+
 // startProxy starts a baker server behind a real TCP listener with a single
 // backend registered statically for domain.
 func startProxy(tb testing.TB, backend http.Handler, domain string) string {
 	tb.Helper()
+	quietLogs(tb)
 
 	be := httptest.NewServer(backend)
 	tb.Cleanup(be.Close)
@@ -97,6 +109,24 @@ func BenchmarkProxyHTTPSmall(b *testing.B) {
 	})
 }
 
+// BenchmarkProxyHTTPHighConcurrency runs many more concurrent clients than
+// CPUs, which stresses the backend connection pool.
+func BenchmarkProxyHTTPHighConcurrency(b *testing.B) {
+	url := startProxy(b, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("OK"))
+	}), "busy.example.com")
+	client := benchClient(b)
+
+	b.SetParallelism(32) // 32 * GOMAXPROCS goroutines
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			doGet(b, client, url+"/hello", "busy.example.com")
+		}
+	})
+}
+
 // BenchmarkProxyHTTPLarge measures streaming throughput for a 1MiB response.
 func BenchmarkProxyHTTPLarge(b *testing.B) {
 	payload := bytes.Repeat([]byte("x"), 1<<20)
@@ -119,6 +149,7 @@ func BenchmarkProxyHTTPLarge(b *testing.B) {
 // BenchmarkProxyHTTPWithRules measures a route that carries middleware rules
 // delivered through the dynamic config endpoint.
 func BenchmarkProxyHTTPWithRules(b *testing.B) {
+	quietLogs(b)
 	const domain = "rules.example.com"
 	config := fmt.Sprintf(`{"endpoints":[{"domain":%q,"path":"/*","rules":[
 		{"type":"ReplacePath","args":{"search":"/api","replace":"","times":1}},

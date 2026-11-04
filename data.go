@@ -3,6 +3,7 @@ package baker
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
 	"net/netip"
 	"strings"
 )
@@ -62,6 +63,10 @@ type Config struct {
 type Service struct {
 	Containers []*Container
 	Endpoint   *Endpoint
+
+	// handlers[i] serves requests routed to Containers[i]; see
+	// Server.buildHandler.
+	handlers []http.Handler
 }
 
 type Driver interface {

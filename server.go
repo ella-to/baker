@@ -1,7 +1,6 @@
 package baker
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,9 +9,7 @@ import (
 	"log/slog"
 	"maps"
 	"math/rand/v2"
-	"net"
 	"net/http"
-	"net/http/httputil"
 	"net/url"
 	"os"
 	"slices"
@@ -57,7 +54,7 @@ type Server struct {
 
 	rules              map[string]rule.BuilderFunc
 	middlewareCacheMap *collection.Map[rule.Middleware]
-	proxy              *httputil.ReverseProxy
+	proxies            *proxyFactory
 	pingClient         httpclient.Getter
 	runner             *ActionRunner
 	close              chan struct{}
@@ -66,72 +63,8 @@ type Server struct {
 
 var _ http.Handler = (*Server)(nil)
 
-type trackResponseWriter struct {
-	statusCode int
-	w          http.ResponseWriter
-}
-
-var _ http.Hijacker = (*trackResponseWriter)(nil)
-
-func (t *trackResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	h, ok := t.w.(http.Hijacker)
-	if !ok {
-		return nil, nil, fmt.Errorf("response writer does not support hijacking")
-	}
-
-	return h.Hijack()
-}
-
-var _ http.ResponseWriter = (*trackResponseWriter)(nil)
-
-func (t *trackResponseWriter) Header() http.Header {
-	return t.w.Header()
-}
-
-func (t *trackResponseWriter) Write(p []byte) (int, error) {
-	return t.w.Write(p)
-}
-
-func (t *trackResponseWriter) WriteHeader(code int) {
-	t.statusCode = code
-	t.w.WriteHeader(code)
-}
-
-// Flush forwards to the underlying writer when it supports flushing so that
-// streaming responses (SSE, chunked transfer) reach the client promptly.
-// httputil.ReverseProxy type-asserts the response writer for http.Flusher; if
-// this wrapper did not implement it, streaming responses would buffer.
-func (t *trackResponseWriter) Flush() {
-	if f, ok := t.w.(http.Flusher); ok {
-		f.Flush()
-	}
-}
-
-// Unwrap exposes the underlying writer so http.ResponseController can reach
-// capabilities not promoted through this wrapper.
-func (t *trackResponseWriter) Unwrap() http.ResponseWriter {
-	return t.w
-}
-
 func isWebSocketRequest(r *http.Request) bool {
 	return strings.ToLower(r.Header.Get("Connection")) == "upgrade" && strings.ToLower(r.Header.Get("Upgrade")) == "websocket"
-}
-
-func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request, container *Container, endpoint *Endpoint) {
-	middlewares, err := s.getMiddlewares(endpoint)
-	if err != nil {
-		slog.Error("failed to get middlewares", "error", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
-	}
-
-	target := &proxyTarget{
-		host:    container.Addr.String(),
-		headers: container.Meta.Static.Headers,
-	}
-	r = r.WithContext(withProxyTarget(r.Context(), target))
-
-	rule.Chain(s.proxy, middlewares...).ServeHTTP(w, r)
 }
 
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request, container *Container) {
@@ -233,16 +166,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	domain := r.Host
 	path := r.URL.Path
 
-	tw := &trackResponseWriter{w: w}
-
 	// Resolve the route directly under the read lock. This is the hot path: it
-	// runs concurrently across cores instead of serializing through the action
-	// runner goroutine.
-	container, endpoint := s.getContainer(domain, path)
-	if container == nil {
-		tw.WriteHeader(http.StatusNotFound)
-		fmt.Fprintf(tw, "not found, domain: %s, path: %s", domain, path)
+	// runs concurrently across cores.
+	container, endpoint, handler := s.lookup(domain, path)
+	if handler == nil {
+		slog.Debug("not found container", "domain", domain, "path", path)
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprintf(w, "not found, domain: %s, path: %s", domain, path)
 		return
+	}
+
+	if slog.Default().Enabled(r.Context(), slog.LevelDebug) {
+		slog.Debug("found container", "container_id", container.Id, "domain", domain, "path", path)
 	}
 
 	// Surface the matched route pattern for any outer observability middleware
@@ -251,11 +186,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ri.Pattern = endpoint.Domain + endpoint.Path
 	}
 
+	// The handler is the endpoint's middleware chain wrapped around the
+	// container's reverse proxy, prebuilt when the route was registered.
 	if isWebSocketRequest(r) {
-		s.handleWebSocket(tw, r, container)
-	} else {
-		s.handleHTTP(tw, r, container, endpoint)
+		s.handleWebSocket(w, r, container)
+		return
 	}
+	handler.ServeHTTP(w, r)
 }
 
 func (s *Server) Close() {
@@ -265,6 +202,21 @@ func (s *Server) Close() {
 
 func (s *Server) RegisterDriver(fn func(Driver)) {
 	fn(s.runner)
+}
+
+// buildHandler builds the request handler for one container on one endpoint:
+// the endpoint's middlewares wrapped around the container's reverse proxy. It
+// runs when a route is registered or its rules change, never per request.
+func (s *Server) buildHandler(container *Container, endpoint *Endpoint) http.Handler {
+	middlewares, err := s.getMiddlewares(endpoint)
+	if err != nil {
+		slog.Error("failed to build middlewares", "container_id", container.Id, "domain", endpoint.Domain, "path", endpoint.Path, "error", err)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+		})
+	}
+
+	return rule.Chain(s.proxies.forContainer(container), middlewares...)
 }
 
 func (s *Server) getMiddlewares(endpoint *Endpoint) ([]rule.Middleware, error) {
@@ -520,13 +472,18 @@ func (s *Server) addRouteLocked(cInfo *containerInfo, endpoint *Endpoint) {
 		paths.Put([]rune(endpoint.Path), service)
 	}
 
-	if !slices.ContainsFunc(service.Containers, func(c *Container) bool { return c.Id == container.Id }) {
-		service.Containers = append(service.Containers, container)
-		slog.Debug("container route added", "container_id", container.Id, "domain", endpoint.Domain, "path", endpoint.Path)
+	if !service.Endpoint.equal(endpoint) {
+		// Rules changed: rebuild every container's handler for this route.
+		service.Endpoint = endpoint
+		for i, c := range service.Containers {
+			service.handlers[i] = s.buildHandler(c, endpoint)
+		}
 	}
 
-	if !service.Endpoint.equal(endpoint) {
-		service.Endpoint = endpoint
+	if !slices.ContainsFunc(service.Containers, func(c *Container) bool { return c.Id == container.Id }) {
+		service.Containers = append(service.Containers, container)
+		service.handlers = append(service.handlers, s.buildHandler(container, service.Endpoint))
+		slog.Debug("container route added", "container_id", container.Id, "domain", endpoint.Domain, "path", endpoint.Path)
 	}
 
 	cInfo.routes[key] = endpoint
@@ -554,6 +511,7 @@ func (s *Server) removeRouteLocked(cInfo *containerInfo, key string, endpoint *E
 	slog.Debug("container route removed", "container_id", id, "domain", endpoint.Domain, "path", endpoint.Path)
 
 	service.Containers = slices.Delete(service.Containers, idx, idx+1)
+	service.handlers = slices.Delete(service.handlers, idx, idx+1)
 	if len(service.Containers) > 0 {
 		return
 	}
@@ -612,33 +570,34 @@ func (s *Server) removeContainerLocked(container *Container) {
 	slog.Debug("container removed", "container_id", container.Id)
 }
 
-func (s *Server) getContainer(domain, path string) (container *Container, endpoint *Endpoint) {
-	defer func() {
-		if container != nil {
-			slog.Debug("found container", "container_id", container.Id, "domain", domain, "path", path)
-		} else {
-			slog.Debug("not found container", "domain", domain, "path", path)
-		}
-	}()
+func (s *Server) getContainer(domain, path string) (*Container, *Endpoint) {
+	container, endpoint, _ := s.lookup(domain, path)
+	return container, endpoint
+}
 
+// lookup resolves a request to a container, its endpoint and the prebuilt
+// handler that proxies to it.
+func (s *Server) lookup(domain, path string) (*Container, *Endpoint, http.Handler) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	paths, ok := s.domainsMap[domain]
 	if !ok {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	service := paths.GetString(path)
 	if service == nil || len(service.Containers) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
-	// randomly select a container from the list
-	// this is not the best way to do this, but it's good enough for now
-	pos := rand.IntN(len(service.Containers))
+	// Pick a random container to spread load across replicas.
+	pos := 0
+	if len(service.Containers) > 1 {
+		pos = rand.IntN(len(service.Containers))
+	}
 
-	return service.Containers[pos], service.Endpoint
+	return service.Containers[pos], service.Endpoint, service.handlers[pos]
 }
 
 // HasDomain checks if a domain is registered with the server.
@@ -702,7 +661,7 @@ func NewServer(opts ...serverOpt) *Server {
 		containersMap:      make(map[string]*containerInfo),
 		domainsMap:         make(map[string]*trie.Node[*Service]),
 		middlewareCacheMap: collection.NewMap[rule.Middleware](),
-		proxy:              newReverseProxy(),
+		proxies:            newProxyFactory(),
 		close:              make(chan struct{}),
 		isDebug:            logLevel == "debug",
 	}

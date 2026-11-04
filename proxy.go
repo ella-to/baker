@@ -2,6 +2,7 @@ package baker
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -11,19 +12,6 @@ import (
 	"sync"
 	"time"
 )
-
-// proxyTarget carries the per-request backend selection into the shared
-// ReverseProxy's Rewrite callback via the request context. This lets a single
-// ReverseProxy (and its connection pool / buffer pool) serve every backend
-// instead of allocating a new proxy per request.
-type proxyTarget struct {
-	host    string
-	headers map[string]string
-}
-
-type proxyTargetKeyType struct{}
-
-var proxyTargetKey proxyTargetKeyType
 
 // bufferPool is a sync.Pool-backed httputil.BufferPool so the ReverseProxy
 // reuses 32KiB copy buffers across requests instead of allocating one per
@@ -46,55 +34,113 @@ func newBufferPool() *bufferPool {
 func (b *bufferPool) Get() []byte  { return *(b.pool.Get().(*[]byte)) }
 func (b *bufferPool) Put(p []byte) { b.pool.Put(&p) }
 
-// newReverseProxy builds the single shared reverse proxy used for all HTTP
-// (non-WebSocket) traffic. The backend is selected per request through the
-// proxyTarget stashed in the request context.
-func newReverseProxy() *httputil.ReverseProxy {
+// proxyFactory holds what every per-container reverse proxy shares: the
+// connection pool (transport), the copy buffer pool and the error handler.
+type proxyFactory struct {
+	transport  *http.Transport
+	bufferPool httputil.BufferPool
+}
+
+func newProxyFactory() *proxyFactory {
 	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
+		// Backends are containers reached directly on the docker network;
+		// routing them through HTTP_PROXY from the environment is never
+		// intended (and costs a NO_PROXY match on every request).
+		Proxy: nil,
 		DialContext: (&net.Dialer{
 			Timeout:   30 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          1000,
-		MaxIdleConnsPerHost:   100,
+		// Keep enough idle connections per backend that bursts of concurrent
+		// requests reuse connections instead of opening (and leaving in
+		// TIME_WAIT) a new one per request. MaxIdleConns 0 means no global cap;
+		// IdleConnTimeout still reaps unused connections.
+		MaxIdleConns:          0,
+		MaxIdleConnsPerHost:   1024,
 		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
+		// A proxy must pass the body through as the backend encoded it. With
+		// compression enabled the transport would add "Accept-Encoding: gzip"
+		// for clients that did not ask for it and then spend CPU decompressing
+		// the response.
+		DisableCompression: true,
+	}
+
+	return &proxyFactory{
+		transport:  transport,
+		bufferPool: newBufferPool(),
+	}
+}
+
+func proxyErrorHandler(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, context.Canceled) {
+		// The client went away; there is nobody to answer and nothing wrong
+		// with the backend.
+		slog.Debug("proxy request canceled", "host", r.Host, "path", r.URL.Path)
+	} else {
+		slog.Error("proxy backend error", "error", err, "host", r.Host, "path", r.URL.Path)
+	}
+	w.WriteHeader(http.StatusBadGateway)
+}
+
+// forContainer builds the reverse proxy for one container. It is created once
+// when the container is routed, so the per-request path does no allocation for
+// target selection or header preparation.
+func (f *proxyFactory) forContainer(c *Container) *httputil.ReverseProxy {
+	target := &url.URL{Scheme: "http", Host: c.Addr.String()}
+
+	var hostOverride string
+	headers := make([][2]string, 0, len(c.Meta.Static.Headers))
+	for k, v := range c.Meta.Static.Headers {
+		if strings.EqualFold(k, "host") {
+			hostOverride = v
+			continue
+		}
+		headers = append(headers, [2]string{http.CanonicalHeaderKey(k), v})
 	}
 
 	return &httputil.ReverseProxy{
-		Transport:  transport,
-		BufferPool: newBufferPool(),
+		Transport:    f.transport,
+		BufferPool:   f.bufferPool,
+		ErrorHandler: proxyErrorHandler,
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			t, _ := pr.In.Context().Value(proxyTargetKey).(*proxyTarget)
-			if t == nil {
-				return
-			}
-
-			out := &url.URL{Scheme: "http", Host: t.host}
-			slog.Debug("rewriting url", "from", pr.In.URL.String(), "to", out.String())
-
-			pr.SetURL(out)
+			pr.SetURL(target)
 			pr.SetXForwarded()
 
-			for k, v := range t.headers {
-				key := strings.ToUpper(k)
-				if key == "HOST" {
-					pr.Out.Host = v
-					continue
-				}
-				pr.Out.Header.Set(key, v)
+			switch {
+			case hostOverride != "":
+				pr.Out.Host = hostOverride
+			case isUpgradeRequest(pr.In):
+				// Keep the public host for upgrades: WebSocket servers commonly
+				// verify the Origin header against Host, which would fail
+				// against the container's IP address.
+				pr.Out.Host = pr.In.Host
 			}
-		},
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			slog.Error("proxy backend error", "error", err, "host", r.Host, "path", r.URL.Path)
-			w.WriteHeader(http.StatusBadGateway)
+
+			for _, h := range headers {
+				pr.Out.Header[h[0]] = []string{h[1]}
+			}
+
+			if slog.Default().Enabled(pr.In.Context(), slog.LevelDebug) {
+				slog.Debug("rewriting url", "from", pr.In.URL.String(), "to", pr.Out.URL.String())
+			}
 		},
 	}
 }
 
-func withProxyTarget(ctx context.Context, t *proxyTarget) context.Context {
-	return context.WithValue(ctx, proxyTargetKey, t)
+// isUpgradeRequest reports whether r asks to switch protocols, e.g. WebSocket.
+// Connection is a comma separated token list ("keep-alive, Upgrade" is what
+// Firefox sends), so a plain equality check is not enough.
+func isUpgradeRequest(r *http.Request) bool {
+	if r.Header.Get("Upgrade") == "" {
+		return false
+	}
+	for _, v := range r.Header["Connection"] {
+		for token := range strings.SplitSeq(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), "upgrade") {
+				return true
+			}
+		}
+	}
+	return false
 }

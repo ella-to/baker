@@ -1,8 +1,10 @@
 package baker
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -86,6 +88,12 @@ func proxyErrorHandler(w http.ResponseWriter, r *http.Request, err error) {
 // forContainer builds the reverse proxy for one container. It is created once
 // when the container is routed, so the per-request path does no allocation for
 // target selection or header preparation.
+//
+// The same proxy also serves WebSocket (and any other protocol) upgrades:
+// httputil.ReverseProxy forwards the upgrade request and, once the backend
+// answers 101 Switching Protocols, splices the two connections together as a
+// raw byte stream. That avoids decoding and re-encoding every frame, and keeps
+// subprotocols, extensions, close codes and message sizes intact.
 func (f *proxyFactory) forContainer(c *Container) *httputil.ReverseProxy {
 	target := &url.URL{Scheme: "http", Host: c.Addr.String()}
 
@@ -143,4 +151,101 @@ func isUpgradeRequest(r *http.Request) bool {
 		}
 	}
 	return false
+}
+
+// Upgraded (WebSocket) connections are long-lived and mostly idle. The stock
+// ReverseProxy tunnels them with io.Copy, which pins a fresh 32KiB buffer per
+// direction for the whole life of the connection (64KiB per socket, idle or
+// not). upgradeResponseWriter hands ReverseProxy a hijacked connection that
+// implements io.ReaderFrom / io.WriterTo, so both io.Copy calls run
+// tunnelCopy instead: a small (8KiB) per-direction buffer while traffic is light, and
+// a pooled 32KiB buffer only while a burst is in flight.
+
+const tunnelSmallBufferSize = 8 << 10
+
+var tunnelBufferPool = newBufferPool()
+
+type upgradeResponseWriter struct {
+	http.ResponseWriter
+}
+
+func (u upgradeResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, brw, err := http.NewResponseController(u.ResponseWriter).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	return &tunnelConn{Conn: conn}, brw, nil
+}
+
+func (u upgradeResponseWriter) Unwrap() http.ResponseWriter {
+	return u.ResponseWriter
+}
+
+type tunnelConn struct {
+	net.Conn
+}
+
+var errNoCloseWrite = errors.New("connection does not support half-close")
+
+// ReadFrom is used by io.Copy(client, backend).
+func (c *tunnelConn) ReadFrom(r io.Reader) (int64, error) {
+	return tunnelCopy(c.Conn, r)
+}
+
+// WriteTo is used by io.Copy(backend, client).
+func (c *tunnelConn) WriteTo(w io.Writer) (int64, error) {
+	return tunnelCopy(w, c.Conn)
+}
+
+// CloseWrite propagates a half-close, which ReverseProxy relies on when one
+// side finishes sending.
+func (c *tunnelConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return errNoCloseWrite
+}
+
+func tunnelCopy(dst io.Writer, src io.Reader) (written int64, err error) {
+	small := make([]byte, tunnelSmallBufferSize)
+	buf := small
+
+	for {
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			nw, werr := dst.Write(buf[:n])
+			written += int64(nw)
+			if werr != nil {
+				err = werr
+				break
+			}
+			if nw != n {
+				err = io.ErrShortWrite
+				break
+			}
+		}
+		if rerr != nil {
+			if rerr != io.EOF {
+				err = rerr
+			}
+			break
+		}
+
+		switch {
+		case n == len(buf) && len(buf) == len(small):
+			// The small buffer filled up: more data is likely queued, switch
+			// to a large pooled buffer for the burst.
+			buf = tunnelBufferPool.Get()
+		case n < len(buf) && len(buf) != len(small):
+			// Burst drained: give the large buffer back before blocking on
+			// a possibly idle connection.
+			tunnelBufferPool.Put(buf)
+			buf = small
+		}
+	}
+
+	if len(buf) != len(small) {
+		tunnelBufferPool.Put(buf)
+	}
+	return written, err
 }

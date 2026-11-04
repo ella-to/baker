@@ -3,21 +3,17 @@ package baker
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"maps"
 	"math/rand/v2"
 	"net/http"
-	"net/url"
 	"os"
 	"slices"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/coder/websocket"
 
 	"ella.to/baker/internal/collection"
 	"ella.to/baker/internal/httpclient"
@@ -63,105 +59,6 @@ type Server struct {
 
 var _ http.Handler = (*Server)(nil)
 
-func isWebSocketRequest(r *http.Request) bool {
-	return strings.ToLower(r.Header.Get("Connection")) == "upgrade" && strings.ToLower(r.Header.Get("Upgrade")) == "websocket"
-}
-
-func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request, container *Container) {
-	targetURL := &url.URL{
-		Scheme: "ws",
-		Host:   container.Addr.String(),
-		Path:   r.URL.Path,
-	}
-
-	host := r.Host
-
-	for k, v := range container.Meta.Static.Headers {
-		key := strings.ToUpper(k)
-		if key == "HOST" {
-			host = v
-			break
-		}
-	}
-
-	clientConn, _, err := websocket.Dial(r.Context(), targetURL.String(), &websocket.DialOptions{
-		HTTPHeader: r.Header,
-		Host:       host,
-	})
-	if err != nil {
-		http.Error(w, fmt.Sprintf("Error connecting to backend server: %s", err), http.StatusInternalServerError)
-		return
-	}
-	defer clientConn.Close(websocket.StatusNormalClosure, "")
-
-	serverConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true,
-	})
-	if err != nil {
-		http.Error(w, fmt.Sprintf("Error connecting to backend server: %s", err), http.StatusInternalServerError)
-		return
-	}
-	defer serverConn.Close(websocket.StatusNormalClosure, "")
-
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-
-	// Proxy data in both directions. Each direction uses its own error variable
-	// to avoid a data race on a shared one, and cancels the shared context when
-	// it finishes so the other direction unblocks and the connections close.
-	go func() {
-		defer cancel()
-		if err := copyWebsocketStream(ctx, clientConn, serverConn); err != nil {
-			slog.Error("failed to copy data between server and client", "error", err)
-		}
-	}()
-
-	if err := copyWebsocketStream(ctx, serverConn, clientConn); err != nil {
-		slog.Error("failed to copy data between client and server", "error", err)
-	}
-}
-
-func copyWebsocketStream(ctx context.Context, dst, src *websocket.Conn) error {
-	var msgType websocket.MessageType
-	var r io.Reader
-	var w io.WriteCloser
-	var err error
-
-	for {
-		msgType, r, err = src.Reader(ctx)
-		if err != nil {
-			break
-		}
-
-		w, err = dst.Writer(ctx, msgType)
-		if err != nil {
-			break
-		}
-
-		_, err = io.Copy(w, r)
-		if err != nil {
-			_ = w.Close()
-			break
-		}
-
-		// The writer must be closed to flush the WebSocket frame (set the FIN
-		// bit) to the other peer. Without this, messages are buffered and never
-		// delivered.
-		err = w.Close()
-		if err != nil {
-			break
-		}
-	}
-
-	if errors.Is(err, context.Canceled) {
-		return nil
-	} else if errors.Is(err, io.EOF) {
-		return nil
-	}
-
-	return err
-}
-
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	domain := r.Host
 	path := r.URL.Path
@@ -187,10 +84,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The handler is the endpoint's middleware chain wrapped around the
-	// container's reverse proxy, prebuilt when the route was registered.
-	if isWebSocketRequest(r) {
-		s.handleWebSocket(w, r, container)
-		return
+	// container's reverse proxy, prebuilt when the route was registered. It
+	// handles plain HTTP and protocol upgrades (WebSocket) alike.
+	if isUpgradeRequest(r) {
+		w = upgradeResponseWriter{ResponseWriter: w}
 	}
 	handler.ServeHTTP(w, r)
 }

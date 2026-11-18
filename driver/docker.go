@@ -118,7 +118,8 @@ func (d *Docker) loadContainerById(ctx context.Context, id string) (*baker.Conta
 				IPAddress string `json:"IPAddress"`
 			} `json:"Networks"`
 		} `json:"NetworkSettings"`
-		ID string `json:"Id"`
+		ID   string `json:"Id"`
+		Name string `json:"Name"`
 	}{}
 
 	err = json.NewDecoder(r).Decode(&payload)
@@ -157,6 +158,7 @@ func (d *Docker) loadContainerById(ctx context.Context, id string) (*baker.Conta
 
 	container := &baker.Container{
 		Id:         id,
+		Name:       strings.TrimPrefix(payload.Name, "/"),
 		Addr:       addr,
 		ConfigPath: labels.Service.Ping,
 	}

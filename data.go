@@ -17,10 +17,26 @@ type Meta struct {
 }
 
 type Container struct {
-	Id         string
+	Id string
+	// Name is a human readable name (e.g. the docker container name). It is
+	// only used for logging.
+	Name       string
 	ConfigPath string
 	Addr       netip.AddrPort
 	Meta       Meta
+}
+
+// shortID truncates a container id the way `docker ps` displays it.
+func shortID(id string) string {
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
+}
+
+// logAttrs identifies a container in log lines.
+func (c *Container) logAttrs() []any {
+	return []any{"container", c.Name, "container_id", shortID(c.Id), "addr", c.Addr.String()}
 }
 
 type Endpoint struct {

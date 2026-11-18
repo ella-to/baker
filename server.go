@@ -150,6 +150,15 @@ func (s *Server) getMiddlewares(endpoint *Endpoint) ([]rule.Middleware, error) {
 	return middlewares, nil
 }
 
+// ruleTypes lists the rule names of an endpoint for logging.
+func ruleTypes(rules []Rule) []string {
+	types := make([]string, len(rules))
+	for i := range rules {
+		types[i] = rules[i].Type
+	}
+	return types
+}
+
 func (s *Server) pingContainers() {
 	// Snapshot the containers under the read lock, then release it before doing
 	// any network I/O or taking the write lock.
@@ -187,22 +196,19 @@ func (s *Server) pingContainer(c *Container) {
 
 	rc, statusCode, err := s.pingClient.Get(ctx, url)
 	if err != nil {
-		slog.Error("failed to call container config endpoint", "container_id", c.Id, "url", url, "error", err)
-		s.recordPingFailure(c)
+		s.recordPingFailure(c, url, fmt.Errorf("failed to call config endpoint: %w", err))
 		return
 	}
 	defer rc.Close()
 
 	if statusCode >= 400 {
-		slog.Error("container config endpoint returned an error", "container_id", c.Id, "url", url, "status_code", statusCode)
-		s.recordPingFailure(c)
+		s.recordPingFailure(c, url, fmt.Errorf("config endpoint returned status %d", statusCode))
 		return
 	}
 
 	config, err := s.parseConfig(rc)
 	if err != nil {
-		slog.Error("failed to read container config", "container_id", c.Id, "url", url, "error", err)
-		s.recordPingFailure(c)
+		s.recordPingFailure(c, url, err)
 		return
 	}
 
@@ -248,13 +254,19 @@ func (s *Server) addContainerLocked(container *Container) {
 		// Same id but a different address or config (container restarted
 		// with a new IP, labels changed, ...): replace it so no traffic is
 		// sent to the stale address.
-		slog.Debug("container changed, replacing", "container_id", container.Id)
-		s.removeContainerLocked(container)
+		slog.Info("container changed, re-registering", append(container.logAttrs(), "previous_addr", cInfo.container.Addr.String())...)
+		s.removeContainerLocked(cInfo.container)
 	}
 
 	s.containersMap[container.Id] = &containerInfo{
 		container: container,
 		routes:    make(map[string]*Endpoint),
+	}
+
+	if container.Meta.Static.Domain != "" {
+		slog.Info("container registered", append(container.logAttrs(), "mode", "static", "domain", container.Meta.Static.Domain, "path", container.Meta.Static.Path)...)
+	} else {
+		slog.Info("container registered", append(container.logAttrs(), "mode", "dynamic", "config_path", container.ConfigPath)...)
 	}
 
 	if container.Meta.Static.Domain != "" {
@@ -324,8 +336,8 @@ func (s *Server) applyConfig(container *Container, endpoints []Endpoint) {
 		return
 	}
 
-	if cInfo.pingCount > maxPingFailures {
-		slog.Info("container is responding again", "container_id", container.Id)
+	if cInfo.pingCount > 0 {
+		slog.Info("container config endpoint is responding again", append(container.logAttrs(), "failed_pings", cInfo.pingCount)...)
 	}
 	cInfo.pingCount = 0
 
@@ -371,6 +383,7 @@ func (s *Server) addRouteLocked(cInfo *containerInfo, endpoint *Endpoint) {
 
 	if !service.Endpoint.equal(endpoint) {
 		// Rules changed: rebuild every container's handler for this route.
+		slog.Info("route rules changed", "domain", endpoint.Domain, "path", endpoint.Path, "rules", ruleTypes(endpoint.Rules))
 		service.Endpoint = endpoint
 		for i, c := range service.Containers {
 			service.handlers[i] = s.buildHandler(c, endpoint)
@@ -380,7 +393,7 @@ func (s *Server) addRouteLocked(cInfo *containerInfo, endpoint *Endpoint) {
 	if !slices.ContainsFunc(service.Containers, func(c *Container) bool { return c.Id == container.Id }) {
 		service.Containers = append(service.Containers, container)
 		service.handlers = append(service.handlers, s.buildHandler(container, service.Endpoint))
-		slog.Debug("container route added", "container_id", container.Id, "domain", endpoint.Domain, "path", endpoint.Path)
+		slog.Info("route added", append(container.logAttrs(), "domain", endpoint.Domain, "path", endpoint.Path, "rules", ruleTypes(endpoint.Rules), "replicas", len(service.Containers))...)
 	}
 
 	cInfo.routes[key] = endpoint
@@ -405,10 +418,10 @@ func (s *Server) removeRouteLocked(cInfo *containerInfo, key string, endpoint *E
 		return
 	}
 
-	slog.Debug("container route removed", "container_id", id, "domain", endpoint.Domain, "path", endpoint.Path)
-
 	service.Containers = slices.Delete(service.Containers, idx, idx+1)
 	service.handlers = slices.Delete(service.handlers, idx, idx+1)
+
+	slog.Info("route removed", append(cInfo.container.logAttrs(), "domain", endpoint.Domain, "path", endpoint.Path, "replicas", len(service.Containers))...)
 	if len(service.Containers) > 0 {
 		return
 	}
@@ -434,7 +447,11 @@ func (s *Server) removeContainer(container *Container) {
 // is kept and pinged again: a backend that is slow to boot (common during a
 // redeploy) or temporarily unhealthy is routed again as soon as it answers. Only
 // the driver removes containers for good.
-func (s *Server) recordPingFailure(container *Container) {
+//
+// Only state changes are logged: the first failure, and the moment routes are
+// dropped. Repeated failures of an already failing container are debug-only,
+// so a dead backend does not flood the log every ping interval.
+func (s *Server) recordPingFailure(container *Container, url string, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -444,8 +461,14 @@ func (s *Server) recordPingFailure(container *Container) {
 	}
 
 	cInfo.pingCount++
+	if cInfo.pingCount == 1 {
+		slog.Warn("container config ping failed", append(container.logAttrs(), "url", url, "error", err)...)
+	} else {
+		slog.Debug("container config ping failed", append(container.logAttrs(), "url", url, "error", err, "failed_pings", cInfo.pingCount)...)
+	}
+
 	if cInfo.pingCount > maxPingFailures && len(cInfo.routes) > 0 {
-		slog.Error("container is not responding, removing its routes", "container_id", container.Id, "failures", cInfo.pingCount)
+		slog.Error("container is not responding, removing its routes", append(container.logAttrs(), "failed_pings", cInfo.pingCount, "error", err)...)
 		for key, endpoint := range cInfo.routes {
 			s.removeRouteLocked(cInfo, key, endpoint)
 		}
@@ -464,7 +487,7 @@ func (s *Server) removeContainerLocked(container *Container) {
 
 	delete(s.containersMap, container.Id)
 
-	slog.Debug("container removed", "container_id", container.Id)
+	slog.Info("container removed", cInfo.container.logAttrs()...)
 }
 
 func (s *Server) getContainer(domain, path string) (*Container, *Endpoint) {

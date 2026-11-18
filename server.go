@@ -81,6 +81,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// so metric cardinality stays bounded by registered routes, not raw URLs.
 	if ri := routeInfoFromContext(r.Context()); ri != nil {
 		ri.Pattern = endpoint.Domain + endpoint.Path
+		ri.Container = container
 	}
 
 	// The handler is the endpoint's middleware chain wrapped around the

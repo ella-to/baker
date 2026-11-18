@@ -53,6 +53,7 @@ services:
       - BAKER_LOG_LEVEL=DEBUG      # Log level: DEBUG, INFO, WARN, ERROR
       - BAKER_BUFFER_SIZE=100      # Event buffer size
       - BAKER_PING_DURATION=2s     # Health check interval
+      - BAKER_ACCESS_LOG=/var/log/baker/access.log # stdout (default), stderr, off, or a file
       # OpenTelemetry (service.name/version are set by baker at build time)
       - OTEL_DEPLOYMENT_ENVIRONMENT=dev
       - OTEL_EXPORTER_OTLP_ENDPOINT=localhost:4317
@@ -72,6 +73,7 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./acme/cert:/acme/cert
+      - ./logs:/var/log/baker
 
 networks:
   baker:
@@ -118,6 +120,7 @@ networks:
 | `BAKER_LOG_LEVEL` | `INFO` | Logging level |
 | `BAKER_BUFFER_SIZE` | `100` | Docker event buffer size |
 | `BAKER_PING_DURATION` | `2s` | Service health check interval |
+| `BAKER_ACCESS_LOG` | `stdout` | Access log destination: `stdout`, `stderr`, `off`, or a file path (appended to, reopened on `SIGHUP` for logrotate) |
 
 ### OpenTelemetry Environment Variables
 
@@ -199,6 +202,52 @@ Your service should expose a REST endpoint (specified by `baker.service.ping`) t
 | `path` | string | Path pattern (supports `*` wildcard) |
 | `ready` | boolean | Whether the route is active |
 | `rules` | array | Optional middleware rules |
+
+## Logging
+
+### Access log
+
+Every request reaching baker (HTTP and HTTPS, matched or not, including
+WebSockets) is written as one line in nginx's `combined` format, followed by
+extra `key=value` fields:
+
+```
+203.0.113.7 - - [18/Nov/2026:13:25:32 +0000] "POST /users/42?x=1 HTTP/1.1" 201 10 "https://ref.example.com/" "curl/8.4.0" "-" "api.example.com" req_bytes=17 rt=0.012 upstream=172.18.0.5:8000 container="my-api" route="api.example.com/*" scheme=https tls=TLSv1.3 trace_id=4bf92f3577b34da6a3ce929d0e0e4736
+```
+
+| Field | Meaning |
+|-------|---------|
+| `203.0.113.7` | Client IP (`$remote_addr`) |
+| `-` | Basic-auth user, if any (`$remote_user`) |
+| `[...]` | Time the request **arrived** (`rt` is how long it took) |
+| `"POST /users/42?x=1 HTTP/1.1"` | Raw request line, query string included |
+| `201 10` | Status and response body bytes sent |
+| `"referer" "user-agent" "x-forwarded-for"` | As nginx's default `main` format |
+| `"api.example.com"` | Host requested |
+| `req_bytes` | Request body bytes received |
+| `rt` | Total time in seconds (ms precision) |
+| `upstream` / `container` / `route` | Backend address, container name and matched route (`-` on 404) |
+| `scheme` / `tls` | `http` or `https`, and the TLS version |
+| `trace_id` | OpenTelemetry trace id (also returned as the `X-Trace-Id` header) |
+
+Status `499` means the client went away before the backend answered. For a
+WebSocket the line is written when the connection closes, with status `101` and
+the bytes exchanged in each direction over the whole connection. Quotes,
+backslashes and control characters in client-supplied values are escaped as
+`\xHH`, so a request cannot forge log lines.
+
+### Server log
+
+The server log (JSON when OpenTelemetry stdout logs are enabled) records only
+**changes** to the routing table, so it reads as a history of what was routed
+where:
+
+- `container registered` / `container changed, re-registering` / `container removed` — with container name, short id and internal IP:port
+- `route added` / `route removed` / `route rules changed` — domain, path, container and replica count
+- `container config ping failed` (first failure only), `container is not responding, removing its routes`, `container config endpoint is responding again`
+
+Pings that return the same config as before log nothing (repeated failures are
+logged at `DEBUG` only).
 
 ## HTTPS for Localhost Domains
 

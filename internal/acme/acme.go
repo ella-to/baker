@@ -17,7 +17,10 @@ type HostPolicy func(ctx context.Context, host string) error
 // ErrHostNotAllowed is returned when a host is not in the allowed domains list.
 var ErrHostNotAllowed = errors.New("acme: host not allowed")
 
-func Start(handler http.Handler, cachePath string, hostPolicy HostPolicy) error {
+// Start serves handler over HTTPS on :443 and the ACME challenge / HTTPS
+// redirect handler on :80. wrapHTTP, when non-nil, wraps the :80 handler (for
+// example with the access log) so plain HTTP traffic is observed as well.
+func Start(handler http.Handler, cachePath string, hostPolicy HostPolicy, wrapHTTP func(http.Handler) http.Handler) error {
 	if cachePath == "" {
 		cachePath = "."
 	}
@@ -67,9 +70,14 @@ func Start(handler http.Handler, cachePath string, hostPolicy HostPolicy) error 
 		},
 	}
 
+	httpHandler := certManager.HTTPHandler(nil)
+	if wrapHTTP != nil {
+		httpHandler = wrapHTTP(httpHandler)
+	}
+
 	httpServer := &http.Server{
 		Addr:         ":80",
-		Handler:      certManager.HTTPHandler(nil),
+		Handler:      httpHandler,
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 10 * time.Second,
 	}

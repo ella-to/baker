@@ -74,14 +74,20 @@ func newProxyFactory() *proxyFactory {
 	}
 }
 
+// statusClientClosedRequest is nginx's non-standard "client closed request".
+const statusClientClosedRequest = 499
+
 func proxyErrorHandler(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, context.Canceled) {
 		// The client went away; there is nobody to answer and nothing wrong
 		// with the backend.
+		// Nobody reads the response; 499 is what nginx records for this so
+		// it is distinguishable from a backend failure in the access log.
 		slog.Debug("proxy request canceled", "host", r.Host, "path", r.URL.Path)
-	} else {
-		slog.Error("proxy backend error", "error", err, "host", r.Host, "path", r.URL.Path)
+		w.WriteHeader(statusClientClosedRequest)
+		return
 	}
+	slog.Error("proxy backend error", "error", err, "host", r.Host, "path", r.URL.Path)
 	w.WriteHeader(http.StatusBadGateway)
 }
 

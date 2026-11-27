@@ -23,6 +23,8 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -36,8 +38,24 @@ import (
 )
 
 const (
-	meterName = "ella.to/baker"
+	meterName          = "ella.to/baker"
+	maxCachedAttrSets  = 4096
 )
+
+var statusCodeStrings [600]string
+
+func init() {
+	for i := 100; i < len(statusCodeStrings); i++ {
+		statusCodeStrings[i] = strconv.Itoa(i)
+	}
+}
+
+func statusCodeString(code int) string {
+	if code >= 100 && code < len(statusCodeStrings) {
+		return statusCodeStrings[code]
+	}
+	return strconv.Itoa(code)
+}
 
 func Init(ctx context.Context, version string) func() {
 	otelConfig := otelconfig.FromEnv()
@@ -122,13 +140,28 @@ func NewHandler(next http.Handler, opts ...Option) http.Handler {
 	return otelhttp.NewHandler(h, httpOpts...)
 }
 
+type metricAttrKey struct {
+	host   string
+	method string
+	route  string
+	status int
+}
+
+var statusRecorderPool = sync.Pool{
+	New: func() any {
+		return &statusRecorder{}
+	},
+}
+
 // metricsMiddleware emits RED metrics for every request flowing through
 // the baker proxy, using the OTel global meter provider.
 type metricsMiddleware struct {
-	next     http.Handler
-	requests metric.Int64Counter
-	errors   metric.Int64Counter
-	duration metric.Float64Histogram
+	next          http.Handler
+	requests      metric.Int64Counter
+	errors        metric.Int64Counter
+	duration      metric.Float64Histogram
+	attrCache     sync.Map // metricAttrKey -> metric.MeasurementOption
+	attrCacheSize atomic.Int64
 }
 
 func newMetricsMiddleware(next http.Handler) *metricsMiddleware {
@@ -162,31 +195,69 @@ func newMetricsMiddleware(next http.Handler) *metricsMiddleware {
 	return &metricsMiddleware{next: next, requests: requests, errors: errors, duration: duration}
 }
 
+func (m *metricsMiddleware) metricAttrOpt(host, method, route string, status int) metric.MeasurementOption {
+	if route != "unmatched" {
+		key := metricAttrKey{host: host, method: method, route: route, status: status}
+		if v, ok := m.attrCache.Load(key); ok {
+			return v.(metric.MeasurementOption)
+		}
+		opt := metric.WithAttributeSet(attribute.NewSet(
+			attribute.String("http.host", host),
+			attribute.String("http.method", method),
+			attribute.String("http.route", route),
+			attribute.String("http.status_code", statusCodeString(status)),
+		))
+		if m.attrCacheSize.Load() < maxCachedAttrSets {
+			if _, loaded := m.attrCache.LoadOrStore(key, opt); !loaded {
+				m.attrCacheSize.Add(1)
+			}
+		}
+		return opt
+	}
+
+	return metric.WithAttributeSet(attribute.NewSet(
+		attribute.String("http.host", host),
+		attribute.String("http.method", method),
+		attribute.String("http.route", route),
+		attribute.String("http.status_code", statusCodeString(status)),
+	))
+}
+
 func (m *metricsMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+	rec := statusRecorderPool.Get().(*statusRecorder)
+	rec.ResponseWriter = w
+	rec.status = http.StatusOK
+	rec.wroteHeader = false
+	rec.hijacked = false
 
 	// Carry a RouteInfo so baker can report which registered route handled the
 	// request. Using the matched route pattern (not the raw URL path) as the
 	// metric attribute keeps time-series cardinality bounded by the number of
 	// registered routes instead of growing without bound across distinct URLs.
-	ctx, routeInfo := baker.WithRouteInfo(r.Context())
-	m.next.ServeHTTP(rec, r.WithContext(ctx))
+	origCtx := r.Context()
+	ctx, routeInfo := baker.WithRouteInfo(origCtx)
+	if ctx != origCtx {
+		r = r.WithContext(ctx)
+	}
+	m.next.ServeHTTP(rec, r)
+
+	status := rec.status
+	hijacked := rec.hijacked
+	if !hijacked {
+		rec.ResponseWriter = nil
+		statusRecorderPool.Put(rec)
+	}
 
 	route := routeInfo.Pattern
 	if route == "" {
 		route = "unmatched"
 	}
 
-	attrs := metric.WithAttributes(
-		attribute.String("http.host", r.Host),
-		attribute.String("http.method", r.Method),
-		attribute.String("http.route", route),
-		attribute.String("http.status_code", strconv.Itoa(rec.status)),
-	)
+	attrs := m.metricAttrOpt(r.Host, r.Method, route, status)
 
 	m.requests.Add(ctx, 1, attrs)
-	if rec.status >= 500 {
+	if status >= 500 {
 		m.errors.Add(ctx, 1, attrs)
 	}
 	m.duration.Record(ctx, time.Since(start).Seconds(), attrs)
@@ -196,6 +267,7 @@ type statusRecorder struct {
 	http.ResponseWriter
 	status      int
 	wroteHeader bool
+	hijacked    bool
 }
 
 func (s *statusRecorder) WriteHeader(code int) {
@@ -214,6 +286,7 @@ func (s *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	if !ok {
 		return nil, nil, errors.New("otelbaker: response writer does not support hijacking")
 	}
+	s.hijacked = true
 	return hj.Hijack()
 }
 
@@ -223,4 +296,8 @@ func (s *statusRecorder) Flush() {
 	if f, ok := s.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
+}
+
+func (s *statusRecorder) Unwrap() http.ResponseWriter {
+	return s.ResponseWriter
 }

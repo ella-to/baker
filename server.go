@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ella.to/baker/internal/collection"
@@ -37,16 +38,24 @@ type containerInfo struct {
 	pingCount int64
 }
 
+// routingTable is an immutable snapshot of the domain -> path -> Service map.
+// Readers load it atomically with zero lock contention across cores; mutations
+// copy-on-write only the modified domain tries under Server.mu and publish a
+// new snapshot.
+type routingTable struct {
+	domains map[string]*trie.Node[*Service]
+}
+
 type Server struct {
 	bufferSize   int
 	pingDuration time.Duration
 
-	// mu guards containersMap and domainsMap. The request hot path takes the
-	// read lock so lookups run concurrently across cores; the infrequent
-	// mutations (driver add/remove, ping-driven updates) take the write lock.
-	mu            sync.RWMutex
+	// mu serializes mutations to containersMap and domainsMap. The request hot
+	// path reads the lock-free atomic snapshot in table without acquiring mu.
+	mu            sync.Mutex
 	containersMap map[string]*containerInfo       // containerID -> containerInfo
-	domainsMap    map[string]*trie.Node[*Service] // domain -> path -> containers
+	domainsMap    map[string]*trie.Node[*Service] // mutable working copy; guarded by mu
+	table         atomic.Pointer[routingTable]
 
 	rules              map[string]rule.BuilderFunc
 	middlewareCacheMap *collection.Map[rule.Middleware]
@@ -63,13 +72,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	domain := r.Host
 	path := r.URL.Path
 
-	// Resolve the route directly under the read lock. This is the hot path: it
-	// runs concurrently across cores.
-	container, endpoint, handler := s.lookup(domain, path)
+	// Resolve the route lock-free via the atomic routing snapshot.
+	container, service, handler := s.lookup(domain, path)
 	if handler == nil {
-		slog.Debug("not found container", "domain", domain, "path", path)
+		if slog.Default().Enabled(r.Context(), slog.LevelDebug) {
+			slog.Debug("not found container", "domain", domain, "path", path)
+		}
 		w.WriteHeader(http.StatusNotFound)
-		fmt.Fprintf(w, "not found, domain: %s, path: %s", domain, path)
+		_, _ = io.WriteString(w, "not found, domain: ")
+		_, _ = io.WriteString(w, domain)
+		_, _ = io.WriteString(w, ", path: ")
+		_, _ = io.WriteString(w, path)
 		return
 	}
 
@@ -79,8 +92,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Surface the matched route pattern for any outer observability middleware
 	// so metric cardinality stays bounded by registered routes, not raw URLs.
-	if ri := routeInfoFromContext(r.Context()); ri != nil {
-		ri.Pattern = endpoint.Domain + endpoint.Path
+	ri := routeInfoFromContext(r.Context())
+	if ri != nil {
+		ri.Pattern = service.pattern
 		ri.Container = container
 	}
 
@@ -91,6 +105,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w = upgradeResponseWriter{ResponseWriter: w}
 	}
 	handler.ServeHTTP(w, r)
+
+	if ri != nil && !ri.upstreamStart.IsZero() {
+		ri.upstreamTime = time.Since(ri.upstreamStart)
+	}
 }
 
 func (s *Server) Close() {
@@ -100,6 +118,44 @@ func (s *Server) Close() {
 
 func (s *Server) RegisterDriver(fn func(Driver)) {
 	fn(s.runner)
+}
+
+// publishSnapshotLocked builds a new immutable routingTable sharing unchanged
+// domain tries with the previous snapshot and cloning only domains in dirty.
+func (s *Server) publishSnapshotLocked(dirty map[string]struct{}) {
+	if len(dirty) == 0 {
+		return
+	}
+
+	prev := s.table.Load()
+	next := make(map[string]*trie.Node[*Service], len(s.domainsMap))
+	for domain, tr := range s.domainsMap {
+		if _, isDirty := dirty[domain]; !isDirty && prev != nil {
+			if prevTr, ok := prev.domains[domain]; ok {
+				next[domain] = prevTr
+				continue
+			}
+		}
+		next[domain] = tr.Clone()
+	}
+
+	s.table.Store(&routingTable{domains: next})
+}
+
+func (s *Server) publishSingleDomainLocked(domain string) {
+	prev := s.table.Load()
+	next := make(map[string]*trie.Node[*Service], len(s.domainsMap))
+	for d, tr := range s.domainsMap {
+		if d != domain && prev != nil {
+			if prevTr, ok := prev.domains[d]; ok {
+				next[d] = prevTr
+				continue
+			}
+		}
+		next[d] = tr.Clone()
+	}
+
+	s.table.Store(&routingTable{domains: next})
 }
 
 // buildHandler builds the request handler for one container on one endpoint:
@@ -122,7 +178,7 @@ func (s *Server) getMiddlewares(endpoint *Endpoint) ([]rule.Middleware, error) {
 		return rule.Empty, nil
 	}
 
-	middlewares := make([]rule.Middleware, 0)
+	middlewares := make([]rule.Middleware, 0, len(endpoint.Rules))
 
 	for _, r := range endpoint.Rules {
 		builder, ok := s.rules[r.Type]
@@ -161,9 +217,9 @@ func ruleTypes(rules []Rule) []string {
 }
 
 func (s *Server) pingContainers() {
-	// Snapshot the containers under the read lock, then release it before doing
-	// any network I/O or taking the write lock.
-	s.mu.RLock()
+	// Snapshot the containers under the lock, then release it before doing
+	// any network I/O or further mutations.
+	s.mu.Lock()
 	dynamic := make([]*Container, 0, len(s.containersMap))
 	static := make([]*Container, 0)
 	for _, cInfo := range s.containersMap {
@@ -174,7 +230,7 @@ func (s *Server) pingContainers() {
 			static = append(static, cInfo.container)
 		}
 	}
-	s.mu.RUnlock()
+	s.mu.Unlock()
 
 	// Re-assert static routes (idempotent).
 	for _, c := range static {
@@ -321,7 +377,9 @@ func (s *Server) updateContainer(container *Container, endpoint *Endpoint) {
 		return
 	}
 
-	s.addRouteLocked(cInfo, endpoint)
+	if s.addRouteLocked(cInfo, endpoint) {
+		s.publishSingleDomainLocked(endpoint.Domain)
+	}
 }
 
 // applyConfig records a successful ping and reconciles the container's routes
@@ -354,19 +412,33 @@ func (s *Server) syncRoutesLocked(cInfo *containerInfo, endpoints []Endpoint) {
 		desired[endpoints[i].getHashKey()] = struct{}{}
 	}
 
+	var dirty map[string]struct{}
+	markDirty := func(domain string) {
+		if dirty == nil {
+			dirty = make(map[string]struct{}, 2)
+		}
+		dirty[domain] = struct{}{}
+	}
+
 	for key, endpoint := range cInfo.routes {
 		if _, ok := desired[key]; !ok {
-			s.removeRouteLocked(cInfo, key, endpoint)
+			if s.removeRouteLocked(cInfo, key, endpoint) {
+				markDirty(endpoint.Domain)
+			}
 		}
 	}
 
 	for i := range endpoints {
 		endpoint := endpoints[i]
-		s.addRouteLocked(cInfo, &endpoint)
+		if s.addRouteLocked(cInfo, &endpoint) {
+			markDirty(endpoint.Domain)
+		}
 	}
+
+	s.publishSnapshotLocked(dirty)
 }
 
-func (s *Server) addRouteLocked(cInfo *containerInfo, endpoint *Endpoint) {
+func (s *Server) addRouteLocked(cInfo *containerInfo, endpoint *Endpoint) bool {
 	container := cInfo.container
 	key := endpoint.getHashKey()
 
@@ -376,58 +448,114 @@ func (s *Server) addRouteLocked(cInfo *containerInfo, endpoint *Endpoint) {
 		s.domainsMap[endpoint.Domain] = paths
 	}
 
-	service := paths.Get([]rune(endpoint.Path))
-	if service == nil {
-		service = &Service{Endpoint: endpoint}
-		paths.Put([]rune(endpoint.Path), service)
+	existing := paths.GetString(endpoint.Path)
+	if existing != nil && existing.Endpoint.Path != endpoint.Path {
+		// Wildcard fallback matched a different pattern; no exact service at endpoint.Path yet.
+		existing = nil
+	}
+	if existing != nil && existing.Endpoint.equal(endpoint) &&
+		slices.ContainsFunc(existing.Containers, func(c *Container) bool { return c.Id == container.Id }) {
+		// Unchanged route already registered for this container.
+		cInfo.routes[key] = endpoint
+		return false
 	}
 
-	if !service.Endpoint.equal(endpoint) {
-		// Rules changed: rebuild every container's handler for this route.
-		slog.Info("route rules changed", "domain", endpoint.Domain, "path", endpoint.Path, "rules", ruleTypes(endpoint.Rules))
-		service.Endpoint = endpoint
-		for i, c := range service.Containers {
-			service.handlers[i] = s.buildHandler(c, endpoint)
+	// Build a fresh immutable Service so active readers never see partial
+	// mutations to slices or fields.
+	var next *Service
+	if existing == nil {
+		next = &Service{
+			Endpoint:   endpoint,
+			pattern:    endpoint.Domain + endpoint.Path,
+			Containers: []*Container{container},
+			handlers:   []http.Handler{s.buildHandler(container, endpoint)},
+		}
+		slog.Info("route added", append(container.logAttrs(), "domain", endpoint.Domain, "path", endpoint.Path, "rules", ruleTypes(endpoint.Rules), "replicas", 1)...)
+	} else {
+		rulesChanged := !existing.Endpoint.equal(endpoint)
+		hasContainer := slices.ContainsFunc(existing.Containers, func(c *Container) bool { return c.Id == container.Id })
+
+		targetEndpoint := existing.Endpoint
+		if rulesChanged {
+			slog.Info("route rules changed", "domain", endpoint.Domain, "path", endpoint.Path, "rules", ruleTypes(endpoint.Rules))
+			targetEndpoint = endpoint
+		}
+
+		newLen := len(existing.Containers)
+		if !hasContainer {
+			newLen++
+		}
+		containers := make([]*Container, len(existing.Containers), newLen)
+		copy(containers, existing.Containers)
+
+		handlers := make([]http.Handler, len(existing.handlers), newLen)
+		if rulesChanged {
+			for i, c := range containers {
+				handlers[i] = s.buildHandler(c, targetEndpoint)
+			}
+		} else {
+			copy(handlers, existing.handlers)
+		}
+
+		if !hasContainer {
+			containers = append(containers, container)
+			handlers = append(handlers, s.buildHandler(container, targetEndpoint))
+			slog.Info("route added", append(container.logAttrs(), "domain", endpoint.Domain, "path", endpoint.Path, "rules", ruleTypes(endpoint.Rules), "replicas", len(containers))...)
+		}
+
+		next = &Service{
+			Endpoint:   targetEndpoint,
+			pattern:    targetEndpoint.Domain + targetEndpoint.Path,
+			Containers: containers,
+			handlers:   handlers,
 		}
 	}
 
-	if !slices.ContainsFunc(service.Containers, func(c *Container) bool { return c.Id == container.Id }) {
-		service.Containers = append(service.Containers, container)
-		service.handlers = append(service.handlers, s.buildHandler(container, service.Endpoint))
-		slog.Info("route added", append(container.logAttrs(), "domain", endpoint.Domain, "path", endpoint.Path, "rules", ruleTypes(endpoint.Rules), "replicas", len(service.Containers))...)
-	}
-
+	paths.PutString(endpoint.Path, next)
 	cInfo.routes[key] = endpoint
+	return true
 }
 
-func (s *Server) removeRouteLocked(cInfo *containerInfo, key string, endpoint *Endpoint) {
+func (s *Server) removeRouteLocked(cInfo *containerInfo, key string, endpoint *Endpoint) bool {
 	delete(cInfo.routes, key)
 
 	paths, ok := s.domainsMap[endpoint.Domain]
 	if !ok {
-		return
+		return false
 	}
 
-	service := paths.Get([]rune(endpoint.Path))
-	if service == nil {
-		return
+	existing := paths.GetString(endpoint.Path)
+	if existing == nil || existing.Endpoint.Path != endpoint.Path {
+		return false
 	}
 
 	id := cInfo.container.Id
-	idx := slices.IndexFunc(service.Containers, func(c *Container) bool { return c.Id == id })
+	idx := slices.IndexFunc(existing.Containers, func(c *Container) bool { return c.Id == id })
 	if idx < 0 {
-		return
+		return false
 	}
 
-	service.Containers = slices.Delete(service.Containers, idx, idx+1)
-	service.handlers = slices.Delete(service.handlers, idx, idx+1)
+	newLen := len(existing.Containers) - 1
+	slog.Info("route removed", append(cInfo.container.logAttrs(), "domain", endpoint.Domain, "path", endpoint.Path, "replicas", newLen)...)
+	if newLen > 0 {
+		containers := make([]*Container, 0, newLen)
+		containers = append(containers, existing.Containers[:idx]...)
+		containers = append(containers, existing.Containers[idx+1:]...)
 
-	slog.Info("route removed", append(cInfo.container.logAttrs(), "domain", endpoint.Domain, "path", endpoint.Path, "replicas", len(service.Containers))...)
-	if len(service.Containers) > 0 {
-		return
+		handlers := make([]http.Handler, 0, newLen)
+		handlers = append(handlers, existing.handlers[:idx]...)
+		handlers = append(handlers, existing.handlers[idx+1:]...)
+
+		paths.PutString(endpoint.Path, &Service{
+			Endpoint:   existing.Endpoint,
+			pattern:    existing.pattern,
+			Containers: containers,
+			handlers:   handlers,
+		})
+		return true
 	}
 
-	paths.Del([]rune(endpoint.Path))
+	paths.DelString(endpoint.Path)
 	s.middlewareCacheMap.Delete(key)
 	// Drop the domain entirely once it has no remaining routes, so HasDomain
 	// (used by ACME) does not report stale domains and the map does not retain
@@ -435,6 +563,7 @@ func (s *Server) removeRouteLocked(cInfo *containerInfo, key string, endpoint *E
 	if paths.Size() == 0 {
 		delete(s.domainsMap, endpoint.Domain)
 	}
+	return true
 }
 
 func (s *Server) removeContainer(container *Container) {
@@ -470,9 +599,13 @@ func (s *Server) recordPingFailure(container *Container, url string, err error) 
 
 	if cInfo.pingCount > maxPingFailures && len(cInfo.routes) > 0 {
 		slog.Error("container is not responding, removing its routes", append(container.logAttrs(), "failed_pings", cInfo.pingCount, "error", err)...)
+		dirty := make(map[string]struct{}, len(cInfo.routes))
 		for key, endpoint := range cInfo.routes {
-			s.removeRouteLocked(cInfo, key, endpoint)
+			if s.removeRouteLocked(cInfo, key, endpoint) {
+				dirty[endpoint.Domain] = struct{}{}
+			}
 		}
+		s.publishSnapshotLocked(dirty)
 	}
 }
 
@@ -482,27 +615,35 @@ func (s *Server) removeContainerLocked(container *Container) {
 		return
 	}
 
+	var dirty map[string]struct{}
 	for key, endpoint := range cInfo.routes {
-		s.removeRouteLocked(cInfo, key, endpoint)
+		if s.removeRouteLocked(cInfo, key, endpoint) {
+			if dirty == nil {
+				dirty = make(map[string]struct{}, len(cInfo.routes))
+			}
+			dirty[endpoint.Domain] = struct{}{}
+		}
 	}
 
 	delete(s.containersMap, container.Id)
+	s.publishSnapshotLocked(dirty)
 
 	slog.Info("container removed", cInfo.container.logAttrs()...)
 }
 
 func (s *Server) getContainer(domain, path string) (*Container, *Endpoint) {
-	container, endpoint, _ := s.lookup(domain, path)
-	return container, endpoint
+	container, service, _ := s.lookup(domain, path)
+	if service == nil {
+		return nil, nil
+	}
+	return container, service.Endpoint
 }
 
-// lookup resolves a request to a container, its endpoint and the prebuilt
-// handler that proxies to it.
-func (s *Server) lookup(domain, path string) (*Container, *Endpoint, http.Handler) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	paths, ok := s.domainsMap[domain]
+// lookup resolves a request to a container, its service and the prebuilt
+// handler that proxies to it without taking any lock.
+func (s *Server) lookup(domain, path string) (*Container, *Service, http.Handler) {
+	table := s.table.Load()
+	paths, ok := table.domains[domain]
 	if !ok {
 		return nil, nil, nil
 	}
@@ -518,7 +659,7 @@ func (s *Server) lookup(domain, path string) (*Container, *Endpoint, http.Handle
 		pos = rand.IntN(len(service.Containers))
 	}
 
-	return service.Containers[pos], service.Endpoint, service.handlers[pos]
+	return service.Containers[pos], service, service.handlers[pos]
 }
 
 // HasDomain checks if a domain is registered with the server.
@@ -528,10 +669,7 @@ func (s *Server) HasDomain(ctx context.Context, domain string) bool {
 }
 
 func (s *Server) hasDomain(domain string) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	_, ok := s.domainsMap[domain]
+	_, ok := s.table.Load().domains[domain]
 	return ok
 }
 
@@ -586,6 +724,7 @@ func NewServer(opts ...serverOpt) *Server {
 		close:              make(chan struct{}),
 		isDebug:            logLevel == "debug",
 	}
+	s.table.Store(&routingTable{})
 
 	// A single reused client for health pings; its idle connections are pooled
 	// across ping cycles instead of being rebuilt each time.
@@ -616,11 +755,14 @@ func NewServer(opts ...serverOpt) *Server {
 	go func() {
 		defer slog.Debug("Server: stopped")
 
+		ticker := time.NewTicker(s.pingDuration)
+		defer ticker.Stop()
+
 		for {
 			select {
 			case <-s.close:
 				return
-			case <-time.After(s.pingDuration):
+			case <-ticker.C:
 				s.runner.Pinger()
 			}
 		}

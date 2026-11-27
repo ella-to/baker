@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/netip"
-	"strings"
 )
 
 type Meta struct {
@@ -46,12 +45,7 @@ type Endpoint struct {
 }
 
 func (e *Endpoint) getHashKey() string {
-	var sb strings.Builder
-
-	sb.WriteString(e.Domain)
-	sb.WriteString(e.Path)
-
-	return sb.String()
+	return e.Domain + e.Path
 }
 
 // equal reports whether two endpoints describe the same route and rules.
@@ -79,6 +73,10 @@ type Config struct {
 type Service struct {
 	Containers []*Container
 	Endpoint   *Endpoint
+
+	// pattern is the precomputed "domain+path" label for RouteInfo so the
+	// request hot path never allocates a concatenated string.
+	pattern string
 
 	// handlers[i] serves requests routed to Containers[i]; see
 	// Server.buildHandler.

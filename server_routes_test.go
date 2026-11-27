@@ -176,3 +176,45 @@ func TestReAddWithNewAddressReplacesContainer(t *testing.T) {
 		}
 	}
 }
+
+// TestWildcardAndExactRouteCoexist verifies that adding an exact route on a
+// domain that already has a wildcard route keeps both routes distinct and
+// removing the exact route does not remove the wildcard.
+func TestWildcardAndExactRouteCoexist(t *testing.T) {
+	wildBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("wild"))
+	}))
+	t.Cleanup(wildBackend.Close)
+	exactBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("exact"))
+	}))
+	t.Cleanup(exactBackend.Close)
+
+	srv := baker.NewServer(baker.WithPingDuration(time.Hour))
+	t.Cleanup(srv.Close)
+	var driver baker.Driver
+	srv.RegisterDriver(func(d baker.Driver) { driver = d })
+
+	wildC := staticContainer(t, "wild-c", "coexist.example.com", "/*", backendAddr(t, wildBackend))
+	exactC := staticContainer(t, "exact-c", "coexist.example.com", "/api", backendAddr(t, exactBackend))
+	driver.Add(wildC)
+	driver.Add(exactC)
+
+	check := func(path, want string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Host = "coexist.example.com"
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		if rr.Body.String() != want {
+			t.Fatalf("GET %s = %q, want %q", path, rr.Body.String(), want)
+		}
+	}
+
+	check("/api", "exact")
+	check("/other", "wild")
+
+	driver.Remove(exactC)
+	check("/api", "wild")
+	check("/other", "wild")
+}

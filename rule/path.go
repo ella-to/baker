@@ -24,14 +24,20 @@ func (a *AppendPath) UpdateMiddleware(newImpl Middleware) Middleware {
 }
 
 func (a *AppendPath) Process(next http.Handler) http.Handler {
+	begin, end := a.Begin, a.End
+	if begin == "" && end == "" {
+		return next
+	}
+
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var bs strings.Builder
-
-		bs.WriteString(a.Begin)
-		bs.WriteString(r.URL.Path)
-		bs.WriteString(a.End)
-
-		r.URL.Path = bs.String()
+		switch {
+		case end == "":
+			r.URL.Path = begin + r.URL.Path
+		case begin == "":
+			r.URL.Path = r.URL.Path + end
+		default:
+			r.URL.Path = begin + r.URL.Path + end
+		}
 
 		next.ServeHTTP(w, r)
 	})
@@ -87,8 +93,12 @@ func (p *ReplacePath) UpdateMiddleware(newImpl Middleware) Middleware {
 }
 
 func (p *ReplacePath) Process(next http.Handler) http.Handler {
+	if p.Search == "" || p.Times == 0 {
+		return next
+	}
+	search, replace, times := p.Search, p.Replace, p.Times
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r.URL.Path = strings.Replace(r.URL.Path, p.Search, p.Replace, p.Times)
+		r.URL.Path = strings.Replace(r.URL.Path, search, replace, times)
 		next.ServeHTTP(w, r)
 	})
 }

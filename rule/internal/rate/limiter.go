@@ -1,14 +1,16 @@
 package rate
 
 import (
-	"fmt"
 	"math"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/cespare/xxhash/v2"
 )
+
+const numCounterShards = 64
 
 type LimitCounter interface {
 	Config(requestLimit int, windowLength time.Duration)
@@ -23,8 +25,10 @@ func NewRateLimiter(requestLimit int, windowLength time.Duration, options ...Opt
 
 func newRateLimiter(requestLimit int, windowLength time.Duration, options ...Option) *rateLimiter {
 	rl := &rateLimiter{
-		requestLimit: requestLimit,
-		windowLength: windowLength,
+		requestLimit:  requestLimit,
+		windowLength:  windowLength,
+		limitVal:      intHeaderVal(requestLimit),
+		retryAfterVal: intHeaderVal(int(windowLength.Seconds())),
 	}
 
 	for _, opt := range options {
@@ -38,17 +42,14 @@ func newRateLimiter(requestLimit int, windowLength time.Duration, options ...Opt
 	}
 
 	if rl.limitCounter == nil {
-		rl.limitCounter = &localCounter{
-			counters:     make(map[uint64]*count),
-			windowLength: windowLength,
-		}
+		lc := newLocalCounter(windowLength)
+		rl.limitCounter = lc
+		rl.local = lc
 	}
 	rl.limitCounter.Config(requestLimit, windowLength)
 
 	if rl.onRequestLimit == nil {
-		rl.onRequestLimit = func(w http.ResponseWriter, r *http.Request) {
-			http.Error(w, http.StatusText(http.StatusTooManyRequests), http.StatusTooManyRequests)
-		}
+		rl.onRequestLimit = writeTooManyRequests
 	}
 
 	return rl
@@ -57,8 +58,12 @@ func newRateLimiter(requestLimit int, windowLength time.Duration, options ...Opt
 type rateLimiter struct {
 	requestLimit   int
 	windowLength   time.Duration
+	limitVal       []string
+	retryAfterVal  []string
+	resetCache     unixHeaderCache
 	keyFn          KeyFunc
 	limitCounter   LimitCounter
+	local          *localCounter
 	onRequestLimit http.HandlerFunc
 	mu             sync.Mutex
 }
@@ -94,11 +99,27 @@ func (l *rateLimiter) Handler(next http.Handler) http.Handler {
 			return
 		}
 
-		currentWindow := time.Now().UTC().Truncate(l.windowLength)
+		hdr := w.Header()
+		hdr["X-RateLimit-Limit"] = l.limitVal
 
-		w.Header().Set("X-RateLimit-Limit", fmt.Sprintf("%d", l.requestLimit))
-		w.Header().Set("X-RateLimit-Remaining", fmt.Sprintf("%d", 0))
-		w.Header().Set("X-RateLimit-Reset", fmt.Sprintf("%d", currentWindow.Add(l.windowLength).Unix()))
+		if l.local != nil {
+			now := time.Now()
+			remaining, resetUnix, allowed := l.local.allowAndIncrement(key, now, l.requestLimit, getIncrement(r.Context()))
+			hdr["X-RateLimit-Reset"] = l.resetCache.get(resetUnix)
+			hdr["X-RateLimit-Remaining"] = intHeaderVal(remaining)
+
+			if !allowed {
+				hdr["Retry-After"] = l.retryAfterVal
+				l.onRequestLimit(w, r)
+				return
+			}
+
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		currentWindow := time.Now().UTC().Truncate(l.windowLength)
+		hdr["X-RateLimit-Reset"] = l.resetCache.get(currentWindow.Add(l.windowLength).Unix())
 
 		l.mu.Lock()
 		_, rate, err := l.Status(key)
@@ -109,13 +130,15 @@ func (l *rateLimiter) Handler(next http.Handler) http.Handler {
 		}
 		nrate := int(math.Round(rate))
 
+		remaining := 0
 		if l.requestLimit > nrate {
-			w.Header().Set("X-RateLimit-Remaining", fmt.Sprintf("%d", l.requestLimit-nrate))
+			remaining = l.requestLimit - nrate
 		}
+		hdr["X-RateLimit-Remaining"] = intHeaderVal(remaining)
 
 		if nrate >= l.requestLimit {
 			l.mu.Unlock()
-			w.Header().Set("Retry-After", fmt.Sprintf("%d", int(l.windowLength.Seconds()))) // RFC 6585
+			hdr["Retry-After"] = l.retryAfterVal
 			l.onRequestLimit(w, r)
 			return
 		}
@@ -132,23 +155,41 @@ func (l *rateLimiter) Handler(next http.Handler) http.Handler {
 	})
 }
 
+type counterKey struct {
+	keyHash uint64
+	window  int64
+}
+
+type count struct {
+	value         int
+	updatedAtNano int64
+}
+
+type counterShard struct {
+	mu            sync.Mutex
+	counters      map[counterKey]count
+	lastEvictNano int64
+	_             [40]byte // pad to avoid false sharing across shards
+}
+
 type localCounter struct {
-	counters     map[uint64]*count
+	shards       [numCounterShards]counterShard
 	windowLength time.Duration
-	lastEvict    time.Time
-	mu           sync.Mutex
+}
+
+func newLocalCounter(windowLength time.Duration) *localCounter {
+	c := &localCounter{
+		windowLength: windowLength,
+	}
+	for i := range c.shards {
+		c.shards[i].counters = make(map[counterKey]count)
+	}
+	return c
 }
 
 var _ LimitCounter = &localCounter{}
 
-type count struct {
-	value     int
-	updatedAt time.Time
-}
-
 func (c *localCounter) Config(requestLimit int, windowLength time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.windowLength = windowLength
 }
 
@@ -157,61 +198,107 @@ func (c *localCounter) Increment(key string, currentWindow time.Time) error {
 }
 
 func (c *localCounter) IncrementBy(key string, currentWindow time.Time, amount int) error {
-	c.evict()
+	nowNano := time.Now().UnixNano()
+	keyHash := xxhash.Sum64String(key)
+	ck := counterKey{keyHash: keyHash, window: currentWindow.Unix()}
+	evictAfter := int64(c.windowLength * 3)
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	hkey := LimitCounterKey(key, currentWindow)
-
-	v, ok := c.counters[hkey]
-	if !ok {
-		v = &count{}
-		c.counters[hkey] = v
-	}
+	s := &c.shards[keyHash&(numCounterShards-1)]
+	s.mu.Lock()
+	c.evictShardLocked(s, nowNano, evictAfter)
+	v := s.counters[ck]
 	v.value += amount
-	v.updatedAt = time.Now()
+	v.updatedAtNano = nowNano
+	s.counters[ck] = v
+	s.mu.Unlock()
 
 	return nil
 }
 
 func (c *localCounter) Get(key string, currentWindow, previousWindow time.Time) (int, int, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	keyHash := xxhash.Sum64String(key)
+	currKey := counterKey{keyHash: keyHash, window: currentWindow.Unix()}
+	prevKey := counterKey{keyHash: keyHash, window: previousWindow.Unix()}
 
-	curr, ok := c.counters[LimitCounterKey(key, currentWindow)]
-	if !ok {
-		curr = &count{value: 0, updatedAt: time.Now()}
-	}
-	prev, ok := c.counters[LimitCounterKey(key, previousWindow)]
-	if !ok {
-		prev = &count{value: 0, updatedAt: time.Now()}
-	}
+	s := &c.shards[keyHash&(numCounterShards-1)]
+	s.mu.Lock()
+	curr := s.counters[currKey].value
+	prev := s.counters[prevKey].value
+	s.mu.Unlock()
 
-	return curr.value, prev.value, nil
+	return curr, prev, nil
 }
 
-func (c *localCounter) evict() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+// allowAndIncrement combines status check, eviction, and increment under a
+// single shard lock and a single timestamp read.
+func (c *localCounter) allowAndIncrement(key string, now time.Time, requestLimit, amount int) (remaining int, resetUnix int64, allowed bool) {
+	utc := now.UTC()
+	currentWindow := utc.Truncate(c.windowLength)
+	previousWindow := currentWindow.Add(-c.windowLength)
+	resetUnix = currentWindow.Add(c.windowLength).Unix()
 
-	d := c.windowLength * 3
+	keyHash := xxhash.Sum64String(key)
+	currKey := counterKey{keyHash: keyHash, window: currentWindow.Unix()}
+	prevKey := counterKey{keyHash: keyHash, window: previousWindow.Unix()}
+	nowNano := now.UnixNano()
+	evictAfter := int64(c.windowLength * 3)
 
-	if time.Since(c.lastEvict) < d {
+	s := &c.shards[keyHash&(numCounterShards-1)]
+	s.mu.Lock()
+
+	c.evictShardLocked(s, nowNano, evictAfter)
+
+	currEntry := s.counters[currKey]
+	prevCount := s.counters[prevKey].value
+
+	diff := utc.Sub(currentWindow)
+	rate := float64(prevCount)*(float64(c.windowLength)-float64(diff))/float64(c.windowLength) + float64(currEntry.value)
+	nrate := int(math.Round(rate))
+
+	if requestLimit > nrate {
+		remaining = requestLimit - nrate
+	}
+
+	if nrate >= requestLimit {
+		s.mu.Unlock()
+		return remaining, resetUnix, false
+	}
+
+	currEntry.value += amount
+	currEntry.updatedAtNano = nowNano
+	s.counters[currKey] = currEntry
+
+	s.mu.Unlock()
+	return remaining, resetUnix, true
+}
+
+func (c *localCounter) evictShardLocked(s *counterShard, nowNano, evictAfter int64) {
+	if evictAfter <= 0 || nowNano-s.lastEvictNano < evictAfter {
 		return
 	}
-	c.lastEvict = time.Now()
-
-	for k, v := range c.counters {
-		if time.Since(v.updatedAt) >= d {
-			delete(c.counters, k)
+	s.lastEvictNano = nowNano
+	for k, v := range s.counters {
+		if nowNano-v.updatedAtNano >= evictAfter {
+			delete(s.counters, k)
 		}
 	}
 }
 
 func LimitCounterKey(key string, window time.Time) uint64 {
-	h := xxhash.New()
+	return limitCounterKeyUnix(key, window.Unix())
+}
+
+func limitCounterKeyUnix(key string, unix int64) uint64 {
+	var stackBuf [128]byte
+	if len(key)+20 <= len(stackBuf) {
+		n := copy(stackBuf[:], key)
+		b := strconv.AppendInt(stackBuf[:n], unix, 10)
+		return xxhash.Sum64(b)
+	}
+	var h xxhash.Digest
+	h.Reset()
 	_, _ = h.WriteString(key)
-	fmt.Fprintf(h, "%d", window.Unix())
+	b := strconv.AppendInt(stackBuf[:0], unix, 10)
+	_, _ = h.Write(b)
 	return h.Sum64()
 }

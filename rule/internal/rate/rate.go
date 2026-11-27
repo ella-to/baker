@@ -1,11 +1,66 @@
 package rate
 
 import (
-	"net"
 	"net/http"
+	"net/netip"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
+
+const smallIntLimit = 1024
+
+var smallIntHeaderVals [smallIntLimit + 1][]string
+
+func init() {
+	for i := range smallIntHeaderVals {
+		smallIntHeaderVals[i] = []string{strconv.Itoa(i)}
+	}
+}
+
+func intHeaderVal(n int) []string {
+	if n >= 0 && n <= smallIntLimit {
+		return smallIntHeaderVals[n]
+	}
+	return []string{strconv.Itoa(n)}
+}
+
+type cachedUnixHeader struct {
+	unix int64
+	val  []string
+}
+
+type unixHeaderCache struct {
+	cur atomic.Pointer[cachedUnixHeader]
+}
+
+func (c *unixHeaderCache) get(unix int64) []string {
+	if cur := c.cur.Load(); cur != nil && cur.unix == unix {
+		return cur.val
+	}
+	entry := &cachedUnixHeader{
+		unix: unix,
+		val:  []string{strconv.FormatInt(unix, 10)},
+	}
+	c.cur.Store(entry)
+	return entry.val
+}
+
+var (
+	contentTypeTextPlain = []string{"text/plain; charset=utf-8"}
+	xContentTypeNoSniff  = []string{"nosniff"}
+	tooManyRequestsBody  = []byte("Too Many Requests\n")
+)
+
+func writeTooManyRequests(w http.ResponseWriter, _ *http.Request) {
+	h := w.Header()
+	delete(h, "Content-Length")
+	h["Content-Type"] = contentTypeTextPlain
+	h["X-Content-Type-Options"] = xContentTypeNoSniff
+	w.WriteHeader(http.StatusTooManyRequests)
+	_, _ = w.Write(tooManyRequestsBody)
+}
 
 func Limit(requestLimit int, windowLength time.Duration, options ...Option) func(next http.Handler) http.Handler {
 	return NewRateLimiter(requestLimit, windowLength, options...).Handler
@@ -28,12 +83,32 @@ func LimitByRealIP(requestLimit int, windowLength time.Duration) func(next http.
 	return Limit(requestLimit, windowLength, WithKeyFuncs(KeyByRealIP))
 }
 
-func KeyByIP(r *http.Request) (string, error) {
-	ip, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		ip = r.RemoteAddr
+// stripPort extracts the host part of a host:port string without allocating on
+// bare IPs (including unbracketed IPv6 addresses).
+func stripPort(addr string) string {
+	if len(addr) == 0 {
+		return ""
 	}
-	return canonicalizeIP(ip), nil
+	if addr[0] == '[' {
+		end := strings.IndexByte(addr, ']')
+		if end > 0 && end+1 < len(addr) && addr[end+1] == ':' {
+			return addr[1:end]
+		}
+		return addr
+	}
+	colon := strings.LastIndexByte(addr, ':')
+	if colon < 0 {
+		return addr
+	}
+	if strings.IndexByte(addr[:colon], ':') >= 0 {
+		// Multiple colons without brackets: bare IPv6 address.
+		return addr
+	}
+	return addr[:colon]
+}
+
+func KeyByIP(r *http.Request) (string, error) {
+	return canonicalizeIP(stripPort(r.RemoteAddr)), nil
 }
 
 func KeyByRealIP(r *http.Request) (string, error) {
@@ -50,11 +125,7 @@ func KeyByRealIP(r *http.Request) (string, error) {
 		}
 		ip = xff[:i]
 	} else {
-		var err error
-		ip, _, err = net.SplitHostPort(r.RemoteAddr)
-		if err != nil {
-			ip = r.RemoteAddr
-		}
+		ip = stripPort(r.RemoteAddr)
 	}
 
 	return canonicalizeIP(ip), nil
@@ -97,6 +168,9 @@ func WithNoop() Option {
 }
 
 func composedKeyFunc(keyFuncs ...KeyFunc) KeyFunc {
+	if len(keyFuncs) == 1 {
+		return keyFuncs[0]
+	}
 	return func(r *http.Request) (string, error) {
 		var key strings.Builder
 		for i := 0; i < len(keyFuncs); i++ {
@@ -105,7 +179,7 @@ func composedKeyFunc(keyFuncs ...KeyFunc) KeyFunc {
 				return "", err
 			}
 			key.WriteString(k)
-			key.WriteRune(':')
+			key.WriteByte(':')
 		}
 		return key.String(), nil
 	}
@@ -116,9 +190,7 @@ func composedKeyFunc(keyFuncs ...KeyFunc) KeyFunc {
 // For IPv6 addresses, this is the /64 prefix.
 func canonicalizeIP(ip string) string {
 	isIPv6 := false
-	// This is how net.ParseIP decides if an address is IPv6
-	// https://cs.opensource.google/go/go/+/refs/tags/go1.17.7:src/net/ip.go;l=704
-	for i := 0; !isIPv6 && i < len(ip); i++ {
+	for i := 0; i < len(ip); i++ {
 		switch ip[i] {
 		case '.':
 			// IPv4
@@ -127,16 +199,20 @@ func canonicalizeIP(ip string) string {
 			// IPv6
 			isIPv6 = true
 		}
+		if isIPv6 {
+			break
+		}
 	}
 	if !isIPv6 {
-		// Not an IP address at all
 		return ip
 	}
 
-	ipv6 := net.ParseIP(ip)
-	if ipv6 == nil {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil || !addr.Is6() {
 		return ip
 	}
 
-	return ipv6.Mask(net.CIDRMask(64, 128)).String()
+	b := addr.As16()
+	clear(b[8:])
+	return netip.AddrFrom16(b).String()
 }

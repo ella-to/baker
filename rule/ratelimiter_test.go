@@ -2,6 +2,7 @@ package rule_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -233,5 +234,41 @@ func BenchmarkRateLimiterProcess(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		handler.ServeHTTP(rr, req)
+	}
+}
+
+func BenchmarkRateLimiterMultiIPParallel(b *testing.B) {
+	for _, algo := range []rule.RateLimiterAlgo{rule.RateLimiterAlgoWindow, rule.RateLimiterAlgoBucket} {
+		name := string(algo)
+		b.Run(name, func(b *testing.B) {
+			rl := &rule.RateLimiter{
+				Algo:           algo,
+				RequestLimit:   1000000,
+				WindowDuration: rule.WindowDuration{Duration: time.Minute},
+			}
+			rl.UpdateMiddleware(nil)
+
+			handler := rl.Process(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}))
+
+			ips := make([]string, 256)
+			for i := range ips {
+				ips[i] = fmt.Sprintf("10.0.0.%d:12345", i)
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				req := httptest.NewRequest(http.MethodGet, "/test", nil)
+				rr := httptest.NewRecorder()
+				i := 0
+				for pb.Next() {
+					req.RemoteAddr = ips[i&255]
+					i++
+					handler.ServeHTTP(rr, req)
+				}
+			})
+		})
 	}
 }

@@ -2,11 +2,13 @@ package baker
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"io"
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -64,17 +66,50 @@ type accessLogHandler struct {
 	out  io.Writer
 }
 
-var accessLogBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 0, 512)
-		return &b
-	},
+var (
+	accessLogBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, 512)
+			return &b
+		},
+	}
+	accessLogRecorderPool = sync.Pool{
+		New: func() any {
+			return &accessLogRecorder{}
+		},
+	}
+)
+
+type cachedLogTime struct {
+	sec    int64
+	offset int
+	text   string
+}
+
+var logTimeCache atomic.Pointer[cachedLogTime]
+
+func appendLogTime(b []byte, t time.Time) []byte {
+	sec := t.Unix()
+	_, offset := t.Zone()
+	if c := logTimeCache.Load(); c != nil && c.sec == sec && c.offset == offset {
+		return append(b, c.text...)
+	}
+	var buf [32]byte
+	formatted := t.AppendFormat(buf[:0], accessLogTimeLayout)
+	text := string(formatted)
+	logTimeCache.Store(&cachedLogTime{sec: sec, offset: offset, text: text})
+	return append(b, formatted...)
 }
 
 func (h *accessLogHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 
-	rec := &accessLogRecorder{ResponseWriter: w}
+	rec := accessLogRecorderPool.Get().(*accessLogRecorder)
+	rec.ResponseWriter = w
+	rec.status = 0
+	rec.written = 0
+	rec.hijacked = false
+	rec.routeInfo = RouteInfo{}
 
 	var body *countingBody
 	if r.Body != nil && r.Body != http.NoBody {
@@ -82,8 +117,11 @@ func (h *accessLogHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Body = body
 	}
 
-	ctx, ri := WithRouteInfo(r.Context())
-	r = r.WithContext(ctx)
+	ri := routeInfoFromContext(r.Context())
+	if ri == nil {
+		ri = &rec.routeInfo
+		r = r.WithContext(context.WithValue(r.Context(), routeInfoKey, ri))
+	}
 
 	// Log from a defer so the request is recorded even if a handler panics
 	// (httputil.ReverseProxy aborts with http.ErrAbortHandler).
@@ -92,13 +130,27 @@ func (h *accessLogHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if body != nil {
 			reqBytes = body.n.Load()
 		}
-		reqBytes += rec.tunnelIn.Load()
+		respBytes := rec.written
+		if rec.hijacked {
+			reqBytes += rec.tunnelIn.Load()
+			respBytes += rec.tunnelOut.Load()
+		}
 
 		bp := accessLogBufPool.Get().(*[]byte)
-		line := appendAccessLog((*bp)[:0], r, rec, ri, start, time.Since(start), reqBytes)
+		line := appendAccessLog((*bp)[:0], r, rec, ri, start, time.Since(start), reqBytes, respBytes)
 		_, _ = h.out.Write(line)
-		*bp = line
-		accessLogBufPool.Put(bp)
+		if cap(line) <= 4096 {
+			*bp = line
+			accessLogBufPool.Put(bp)
+		}
+
+		// Do not recycle hijacked recorders because tunnel goroutines may still
+		// briefly update tunnelIn/tunnelOut after ServeHTTP returns.
+		if !rec.hijacked {
+			rec.ResponseWriter = nil
+			rec.routeInfo = RouteInfo{}
+			accessLogRecorderPool.Put(rec)
+		}
 	}()
 
 	h.next.ServeHTTP(rec, r)
@@ -106,19 +158,43 @@ func (h *accessLogHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 const accessLogTimeLayout = "02/Jan/2006:15:04:05 -0700"
 
-func appendAccessLog(b []byte, r *http.Request, rec *accessLogRecorder, ri *RouteInfo, start time.Time, took time.Duration, reqBytes int64) []byte {
-	remote := r.RemoteAddr
-	if host, _, err := net.SplitHostPort(remote); err == nil {
-		remote = host
+func headerFirst(h http.Header, canonicalKey string) string {
+	if v := h[canonicalKey]; len(v) > 0 {
+		return v[0]
 	}
-	b = appendEscaped(b, remote)
+	return ""
+}
+
+func stripRemotePort(addr string) string {
+	if len(addr) == 0 {
+		return ""
+	}
+	if addr[0] == '[' {
+		if end := strings.IndexByte(addr, ']'); end > 0 && end+1 < len(addr) && addr[end+1] == ':' {
+			return addr[1:end]
+		}
+		return addr
+	}
+	colon := strings.LastIndexByte(addr, ':')
+	if colon < 0 || strings.IndexByte(addr[:colon], ':') >= 0 {
+		return addr
+	}
+	return addr[:colon]
+}
+
+func appendAccessLog(b []byte, r *http.Request, rec *accessLogRecorder, ri *RouteInfo, start time.Time, took time.Duration, reqBytes, respBytes int64) []byte {
+	b = appendEscaped(b, stripRemotePort(r.RemoteAddr))
 
 	b = append(b, " - "...)
-	user, _, _ := r.BasicAuth()
-	b = appendEscaped(b, user)
+	if len(r.Header["Authorization"]) > 0 {
+		user, _, _ := r.BasicAuth()
+		b = appendEscaped(b, user)
+	} else {
+		b = append(b, '-')
+	}
 
 	b = append(b, " ["...)
-	b = start.AppendFormat(b, accessLogTimeLayout)
+	b = appendLogTime(b, start)
 	b = append(b, "] \""...)
 
 	b = appendEscapedRaw(b, r.Method)
@@ -134,10 +210,10 @@ func appendAccessLog(b []byte, r *http.Request, rec *accessLogRecorder, ri *Rout
 
 	b = strconv.AppendInt(b, int64(rec.statusCode()), 10)
 	b = append(b, ' ')
-	b = strconv.AppendInt(b, rec.written+rec.tunnelOut.Load(), 10)
+	b = strconv.AppendInt(b, respBytes, 10)
 
-	b = appendQuoted(b, r.Header.Get("Referer"))
-	b = appendQuoted(b, r.Header.Get("User-Agent"))
+	b = appendQuoted(b, headerFirst(r.Header, "Referer"))
+	b = appendQuoted(b, headerFirst(r.Header, "User-Agent"))
 	b = appendQuoted(b, r.Host)
 
 	// $request_time
@@ -157,7 +233,7 @@ func appendAccessLog(b []byte, r *http.Request, rec *accessLogRecorder, ri *Rout
 	}
 
 	b = append(b, " xff="...)
-	b = appendQuotedValue(b, r.Header.Get("X-Forwarded-For"))
+	b = appendQuotedValue(b, headerFirst(r.Header, "X-Forwarded-For"))
 
 	b = append(b, " req_bytes="...)
 	b = strconv.AppendInt(b, reqBytes, 10)
@@ -185,7 +261,7 @@ func appendAccessLog(b []byte, r *http.Request, rec *accessLogRecorder, ri *Rout
 	}
 
 	b = append(b, " trace_id="...)
-	b = appendEscaped(b, rec.Header().Get("X-Trace-Id"))
+	b = appendEscaped(b, headerFirst(rec.Header(), "X-Trace-Id"))
 
 	return append(b, '\n')
 }
@@ -193,7 +269,14 @@ func appendAccessLog(b []byte, r *http.Request, rec *accessLogRecorder, ri *Rout
 // appendSeconds formats d like nginx's $request_time: seconds with
 // millisecond resolution.
 func appendSeconds(b []byte, d time.Duration) []byte {
-	return strconv.AppendFloat(b, d.Seconds(), 'f', 3, 64)
+	if d < 0 {
+		return strconv.AppendFloat(b, d.Seconds(), 'f', 3, 64)
+	}
+	ms := (int64(d) + int64(time.Millisecond)/2) / int64(time.Millisecond)
+	sec := ms / 1000
+	rem := ms % 1000
+	b = strconv.AppendInt(b, sec, 10)
+	return append(b, '.', byte('0'+rem/100), byte('0'+(rem/10)%10), byte('0'+rem%10))
 }
 
 func containerLabel(c *Container) string {
@@ -229,13 +312,19 @@ func appendEscaped(b []byte, s string) []byte {
 
 func appendEscapedRaw(b []byte, s string) []byte {
 	const hex = "0123456789ABCDEF"
+	start := 0
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c < 0x20 || c >= 0x7f || c == '"' || c == '\\' {
+			if start < i {
+				b = append(b, s[start:i]...)
+			}
 			b = append(b, '\\', 'x', hex[c>>4], hex[c&0xf])
-			continue
+			start = i + 1
 		}
-		b = append(b, c)
+	}
+	if start < len(s) {
+		b = append(b, s[start:]...)
 	}
 	return b
 }
@@ -273,8 +362,10 @@ func (c *countingBody) Read(p []byte) (int, error) {
 // wrappers such as otelhttp only expose the interfaces their inner writer has.
 type accessLogRecorder struct {
 	http.ResponseWriter
-	status  int
-	written int64
+	routeInfo RouteInfo
+	status    int
+	written   int64
+	hijacked  bool
 
 	// Bytes moved over a hijacked (WebSocket) connection. The two directions
 	// are copied by separate goroutines that may outlive ServeHTTP briefly.
@@ -308,6 +399,10 @@ func (a *accessLogRecorder) Write(p []byte) (int, error) {
 }
 
 func (a *accessLogRecorder) Flush() {
+	if f, ok := a.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+		return
+	}
 	_ = http.NewResponseController(a.ResponseWriter).Flush()
 }
 
@@ -319,6 +414,7 @@ func (a *accessLogRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	// The reverse proxy only hijacks after the backend agreed to switch
 	// protocols, and writes the 101 straight to the connection.
 	a.status = http.StatusSwitchingProtocols
+	a.hijacked = true
 	return &countingConn{Conn: conn, in: &a.tunnelIn, out: &a.tunnelOut}, brw, nil
 }
 

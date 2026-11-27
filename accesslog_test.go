@@ -244,3 +244,26 @@ func atoi(s string) int {
 	}
 	return n
 }
+
+func BenchmarkAccessLog(b *testing.B) {
+	mw := baker.AccessLog(io.Discard)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("OK"))
+	}))
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/users?active=true", nil)
+		req.Host = "api.example.com"
+		req.RemoteAddr = "203.0.113.7:54321"
+		req.Header.Set("User-Agent", "Mozilla/5.0")
+		req.Header.Set("Referer", "https://example.com/")
+		rr := httptest.NewRecorder()
+		for pb.Next() {
+			rr.Body.Reset()
+			rr.Code = 0
+			mw.ServeHTTP(rr, req)
+		}
+	})
+}

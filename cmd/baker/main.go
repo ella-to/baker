@@ -159,7 +159,7 @@ func orDefault(s, def string) string {
 
 type reopenableFile struct {
 	path string
-	mu   sync.Mutex
+	mu   sync.RWMutex
 	f    *os.File
 }
 
@@ -202,8 +202,8 @@ func (r *reopenableFile) reopen() error {
 }
 
 func (r *reopenableFile) Write(p []byte) (int, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	return r.f.Write(p)
 }
 

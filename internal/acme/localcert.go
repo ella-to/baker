@@ -25,7 +25,7 @@ type localhostCertManager struct {
 	caCert *x509.Certificate
 	caKey  *rsa.PrivateKey
 
-	mu    sync.Mutex
+	mu    sync.RWMutex
 	certs map[string]*tls.Certificate
 }
 
@@ -53,6 +53,13 @@ func (m *localhostCertManager) GetCertificate(chi *tls.ClientHelloInfo) (*tls.Ce
 	if !isLocalhostHost(host) {
 		return nil, fmt.Errorf("local certificate requested for non-localhost host: %s", host)
 	}
+
+	m.mu.RLock()
+	if cert, ok := m.certs[host]; ok {
+		m.mu.RUnlock()
+		return cert, nil
+	}
+	m.mu.RUnlock()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()

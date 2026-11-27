@@ -102,6 +102,21 @@ func TestGetStringMatchesGet(t *testing.T) {
 	}
 }
 
+func TestTrieCloneIsolation(t *testing.T) {
+	tr := trie.New[string]()
+	tr.PutString("/api/*", "api")
+	tr.PutString("/api/v1/users", "users")
+
+	clone := tr.Clone()
+	clone.PutString("/api/v1/posts", "posts")
+	clone.DelString("/api/v1/users")
+
+	assert.Equal(t, "users", tr.GetString("/api/v1/users"))
+	assert.Equal(t, "api", tr.GetString("/api/v1/posts"))
+	assert.Equal(t, "api", clone.GetString("/api/v1/users"))
+	assert.Equal(t, "posts", clone.GetString("/api/v1/posts"))
+}
+
 func TestTrieDelete(t *testing.T) {
 	t.Run("delete leaf node", func(t *testing.T) {
 		tr := trie.New[int]()
@@ -276,6 +291,34 @@ func BenchmarkGetDeepPath(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		tr.Get(deepPath)
+	}
+}
+
+func BenchmarkGetString(b *testing.B) {
+	tr := trie.New[int]()
+	tr.PutString("/a/b/c", 1)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		tr.GetString("/a/b/c")
+	}
+}
+
+func BenchmarkGetStringWithWildcard(b *testing.B) {
+	tr := trie.New[int]()
+	tr.PutString("/api/*", 1)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		tr.GetString("/api/users/123/profile")
+	}
+}
+
+func BenchmarkGetStringDeepPath(b *testing.B) {
+	tr := trie.New[int]()
+	const deepPath = "/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p"
+	tr.PutString(deepPath, 1)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		tr.GetString(deepPath)
 	}
 }
 

@@ -40,8 +40,33 @@ func startAccessLoggedProxy(t *testing.T, backend http.Handler, domain string) (
 }
 
 var accessLineRe = regexp.MustCompile(
-	`^(\S+) - (\S+) \[([^\]]+)\] "([^"]*)" (\d{3}) (\d+) "([^"]*)" "([^"]*)" "([^"]*)" "([^"]*)" ` +
-		`req_bytes=(\d+) rt=(\d+\.\d{3}) upstream=(\S+) container="([^"]*)" route="([^"]*)" scheme=(\S+) trace_id=(\S+)$`)
+	// The datacat prefix: '$remote_addr - $remote_user [$time_local] "$request" '
+	// '$status $body_bytes_sent "$http_referer" "$http_user_agent" '
+	// '"$host" $request_time $upstream_response_time'
+	`^(\S+) - (\S+) \[([^\]]+)\] "([^"]*)" (\d{3}) (\d+) "([^"]*)" "([^"]*)" "([^"]*)" (\d+\.\d{3}) (\d+\.\d{3}|-) ` +
+		`xff="([^"]*)" req_bytes=(\d+) upstream=(\S+) container="([^"]*)" route="([^"]*)" scheme=(\S+)(?: tls=\S+)? trace_id=(\S+)$`)
+
+// Submatch indexes into accessLineRe.
+const (
+	fRemote = iota + 1
+	fUser
+	fTime
+	fRequest
+	fStatus
+	fBytesSent
+	fReferer
+	fUserAgent
+	fHost
+	fRequestTime
+	fUpstreamTime
+	fXFF
+	fReqBytes
+	fUpstream
+	fContainer
+	fRoute
+	fScheme
+	fTraceID
+)
 
 func parseAccessLine(t *testing.T, line string) []string {
 	t.Helper()
@@ -74,31 +99,71 @@ func TestAccessLogProxiedRequest(t *testing.T) {
 
 	m := parseAccessLine(t, logs.lines()[0])
 	expect := map[int]string{
-		1:  "127.0.0.1",
-		2:  "-",
-		4:  "POST /users/42?x=1 HTTP/1.1",
-		5:  "201",
-		6:  "10",
-		7:  "https://ref.example.com/",
-		8:  `evil\x22agent`,
-		9:  "198.51.100.9",
-		10: "api.example.com",
-		11: "17",
-		14: "my-api",
-		15: "api.example.com/*",
-		16: "http",
+		fRemote:    "127.0.0.1",
+		fUser:      "-",
+		fRequest:   "POST /users/42?x=1 HTTP/1.1",
+		fStatus:    "201",
+		fBytesSent: "10",
+		fReferer:   "https://ref.example.com/",
+		fUserAgent: `evil\x22agent`,
+		fHost:      "api.example.com",
+		fXFF:       "198.51.100.9",
+		fReqBytes:  "17",
+		fContainer: "my-api",
+		fRoute:     "api.example.com/*",
+		fScheme:    "http",
 	}
 	for i, want := range expect {
 		if m[i] != want {
 			t.Errorf("field %d = %q, want %q\nline: %s", i, m[i], want, m[0])
 		}
 	}
-	if _, err := time.Parse("02/Jan/2006:15:04:05 -0700", m[3]); err != nil {
-		t.Errorf("bad time_local %q: %v", m[3], err)
+	if _, err := time.Parse("02/Jan/2006:15:04:05 -0700", m[fTime]); err != nil {
+		t.Errorf("bad time_local %q: %v", m[fTime], err)
 	}
-	if !strings.HasPrefix(m[13], "127.0.0.1:") {
-		t.Errorf("upstream = %q, want the backend address", m[13])
+	if m[fUpstreamTime] == "-" {
+		t.Errorf("upstream_response_time = -, want a duration\nline: %s", m[0])
 	}
+	if !strings.HasPrefix(m[fUpstream], "127.0.0.1:") {
+		t.Errorf("upstream = %q, want the backend address", m[fUpstream])
+	}
+}
+
+func TestAccessLogTimings(t *testing.T) {
+	const delay = 150 * time.Millisecond
+	backend := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(delay)
+		_, _ = w.Write([]byte("ok"))
+	})
+	url, logs := startAccessLoggedProxy(t, backend, "slow.example.com")
+
+	req, _ := http.NewRequest(http.MethodGet, url+"/", nil)
+	req.Host = "slow.example.com"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	m := parseAccessLine(t, logs.lines()[0])
+	requestTime := parseSeconds(t, m[fRequestTime])
+	upstreamTime := parseSeconds(t, m[fUpstreamTime])
+	if upstreamTime < delay {
+		t.Errorf("upstream_response_time = %v, want >= %v\nline: %s", upstreamTime, delay, m[0])
+	}
+	if requestTime < upstreamTime {
+		t.Errorf("request_time %v < upstream_response_time %v\nline: %s", requestTime, upstreamTime, m[0])
+	}
+}
+
+func parseSeconds(t *testing.T, s string) time.Duration {
+	t.Helper()
+	d, err := time.ParseDuration(s + "s")
+	if err != nil {
+		t.Fatalf("bad seconds value %q: %v", s, err)
+	}
+	return d
 }
 
 func TestAccessLogUnmatchedRoute(t *testing.T) {
@@ -113,7 +178,8 @@ func TestAccessLogUnmatchedRoute(t *testing.T) {
 	resp.Body.Close()
 
 	m := parseAccessLine(t, logs.lines()[0])
-	if m[5] != "404" || m[13] != "-" || m[14] != "-" || m[15] != "-" || m[10] != "unknown.example.com" {
+	if m[fStatus] != "404" || m[fUpstream] != "-" || m[fContainer] != "-" || m[fRoute] != "-" ||
+		m[fHost] != "unknown.example.com" || m[fUpstreamTime] != "-" {
 		t.Fatalf("unexpected unmatched line: %s", m[0])
 	}
 }
@@ -156,14 +222,17 @@ func TestAccessLogWebSocket(t *testing.T) {
 	}
 
 	m := parseAccessLine(t, logs.lines()[0])
-	if m[5] != "101" {
-		t.Fatalf("status = %s, want 101\n%s", m[5], m[0])
+	if m[fStatus] != "101" {
+		t.Fatalf("status = %s, want 101\n%s", m[fStatus], m[0])
+	}
+	if m[fUpstreamTime] == "-" {
+		t.Errorf("upstream_response_time = -, want the connection duration\n%s", m[0])
 	}
 	// Both directions carried the 4KiB message (plus framing).
-	if n := atoi(m[6]); n < 4096 {
+	if n := atoi(m[fBytesSent]); n < 4096 {
 		t.Errorf("body_bytes_sent = %d, want >= 4096", n)
 	}
-	if n := atoi(m[11]); n < 4096 {
+	if n := atoi(m[fReqBytes]); n < 4096 {
 		t.Errorf("req_bytes = %d, want >= 4096", n)
 	}
 }

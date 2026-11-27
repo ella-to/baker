@@ -1,6 +1,9 @@
 package baker
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // RouteInfo carries the matched route back to an outer handler (for example
 // the OTel metrics middleware or the access log) after baker has resolved a
@@ -13,6 +16,13 @@ type RouteInfo struct {
 	// Container is the backend the request was proxied to, or nil if no route
 	// matched.
 	Container *Container
+
+	// upstreamStart is when the request was sent to the backend (zero if it
+	// never was, e.g. no route matched or a rule rejected it) and
+	// upstreamTime how long the backend took until its response was fully
+	// relayed. Both are set by the proxy and read by the access log.
+	upstreamStart time.Time
+	upstreamTime  time.Duration
 }
 
 type routeInfoKeyType struct{}

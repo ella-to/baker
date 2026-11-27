@@ -208,31 +208,41 @@ Your service should expose a REST endpoint (specified by `baker.service.ping`) t
 ### Access log
 
 Every request reaching baker (HTTP and HTTPS, matched or not, including
-WebSockets) is written as one line in nginx's `combined` format, followed by
-extra `key=value` fields:
+WebSockets) is written as one line that starts with the fields of this nginx
+`log_format`:
+
+```nginx
+log_format datacat '$remote_addr - $remote_user [$time_local] "$request" '
+                   '$status $body_bytes_sent "$http_referer" "$http_user_agent" '
+                   '"$host" $request_time $upstream_response_time';
+```
+
+followed by extra `key=value` fields:
 
 ```
-203.0.113.7 - - [18/Nov/2026:13:25:32 +0000] "POST /users/42?x=1 HTTP/1.1" 201 10 "https://ref.example.com/" "curl/8.4.0" "-" "api.example.com" req_bytes=17 rt=0.012 upstream=172.18.0.5:8000 container="my-api" route="api.example.com/*" scheme=https tls=TLSv1.3 trace_id=4bf92f3577b34da6a3ce929d0e0e4736
+203.0.113.7 - - [18/Nov/2026:13:25:32 +0000] "POST /users/42?x=1 HTTP/1.1" 201 10 "https://ref.example.com/" "curl/8.4.0" "api.example.com" 0.012 0.011 xff="-" req_bytes=17 upstream=172.18.0.5:8000 container="my-api" route="api.example.com/*" scheme=https tls=TLSv1.3 trace_id=4bf92f3577b34da6a3ce929d0e0e4736
 ```
 
 | Field | Meaning |
 |-------|---------|
 | `203.0.113.7` | Client IP (`$remote_addr`) |
 | `-` | Basic-auth user, if any (`$remote_user`) |
-| `[...]` | Time the request **arrived** (`rt` is how long it took) |
+| `[...]` | Time the request **arrived** (`$request_time` is how long it took) |
 | `"POST /users/42?x=1 HTTP/1.1"` | Raw request line, query string included |
 | `201 10` | Status and response body bytes sent |
-| `"referer" "user-agent" "x-forwarded-for"` | As nginx's default `main` format |
-| `"api.example.com"` | Host requested |
+| `"referer" "user-agent"` | `$http_referer` and `$http_user_agent` |
+| `"api.example.com"` | Host requested (`$host`) |
+| `0.012` | `$request_time`: total time in seconds (ms precision) |
+| `0.011` | `$upstream_response_time`: seconds from sending the request to the backend until its response was fully relayed; `-` when no backend was called (no route matched, or a rule rejected the request) |
+| `xff` | `X-Forwarded-For` header sent by the client |
 | `req_bytes` | Request body bytes received |
-| `rt` | Total time in seconds (ms precision) |
 | `upstream` / `container` / `route` | Backend address, container name and matched route (`-` on 404) |
 | `scheme` / `tls` | `http` or `https`, and the TLS version |
 | `trace_id` | OpenTelemetry trace id (also returned as the `X-Trace-Id` header) |
 
 Status `499` means the client went away before the backend answered. For a
-WebSocket the line is written when the connection closes, with status `101` and
-the bytes exchanged in each direction over the whole connection. Quotes,
+WebSocket the line is written when the connection closes, with status `101`,
+both times covering the whole connection, and the bytes exchanged in each direction over the whole connection. Quotes,
 backslashes and control characters in client-supplied values are escaped as
 `\xHH`, so a request cannot forge log lines.
 

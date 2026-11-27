@@ -12,15 +12,26 @@ import (
 	"time"
 )
 
-// AccessLog returns a middleware that writes one line per request to out, in
-// nginx's "combined" format followed by key=value fields useful when
-// investigating an incident:
+// AccessLog returns a middleware that writes one line per request to out. The
+// line starts with exactly these nginx fields:
 //
-//		$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent" "$http_x_forwarded_for" "$host" req_bytes=N rt=S.mmm upstream=IP:PORT container="NAME" route="DOMAIN/PATH" scheme=http|https trace_id=ID
+//	log_format datacat '$remote_addr - $remote_user [$time_local] "$request" '
+//	                   '$status $body_bytes_sent "$http_referer" "$http_user_agent" '
+//	                   '"$host" $request_time $upstream_response_time';
 //
-//	  - $time_local is the time the request arrived (rt is how long it took), so
-//	    long-lived connections such as WebSockets are placed when they started.
+// followed by key=value fields useful when investigating an incident:
+//
+//	xff="$http_x_forwarded_for" req_bytes=N upstream=IP:PORT container="NAME" route="DOMAIN/PATH" scheme=http|https [tls=VERSION] trace_id=ID
+//
+//	  - $time_local is the time the request arrived ($request_time is how long
+//	    it took), so long-lived connections such as WebSockets are placed when
+//	    they started.
 //	  - $request is the raw request line, query string included.
+//	  - $request_time and $upstream_response_time are in seconds with
+//	    millisecond resolution. $upstream_response_time runs from sending the
+//	    request to the backend until its response was fully relayed, and is "-"
+//	    when no request reached a backend (no route matched, a rule rejected
+//	    the request).
 //	  - $body_bytes_sent / req_bytes are the response / request body sizes as
 //	    actually transferred. For a WebSocket (status 101) they are the bytes
 //	    sent to / received from the client over the whole connection.
@@ -127,14 +138,29 @@ func appendAccessLog(b []byte, r *http.Request, rec *accessLogRecorder, ri *Rout
 
 	b = appendQuoted(b, r.Header.Get("Referer"))
 	b = appendQuoted(b, r.Header.Get("User-Agent"))
-	b = appendQuoted(b, r.Header.Get("X-Forwarded-For"))
 	b = appendQuoted(b, r.Host)
+
+	// $request_time
+	b = append(b, ' ')
+	b = appendSeconds(b, took)
+
+	// $upstream_response_time
+	b = append(b, ' ')
+	switch {
+	case ri.upstreamTime > 0:
+		b = appendSeconds(b, ri.upstreamTime)
+	case !ri.upstreamStart.IsZero():
+		// The proxy aborted (panicked) before recording the end.
+		b = appendSeconds(b, time.Since(ri.upstreamStart))
+	default:
+		b = append(b, '-')
+	}
+
+	b = append(b, " xff="...)
+	b = appendQuotedValue(b, r.Header.Get("X-Forwarded-For"))
 
 	b = append(b, " req_bytes="...)
 	b = strconv.AppendInt(b, reqBytes, 10)
-
-	b = append(b, " rt="...)
-	b = strconv.AppendFloat(b, took.Seconds(), 'f', 3, 64)
 
 	b = append(b, " upstream="...)
 	if ri.Container != nil && ri.Container.Addr.IsValid() {
@@ -162,6 +188,12 @@ func appendAccessLog(b []byte, r *http.Request, rec *accessLogRecorder, ri *Rout
 	b = appendEscaped(b, rec.Header().Get("X-Trace-Id"))
 
 	return append(b, '\n')
+}
+
+// appendSeconds formats d like nginx's $request_time: seconds with
+// millisecond resolution.
+func appendSeconds(b []byte, d time.Duration) []byte {
+	return strconv.AppendFloat(b, d.Seconds(), 'f', 3, 64)
 }
 
 func containerLabel(c *Container) string {

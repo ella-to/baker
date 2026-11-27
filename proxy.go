@@ -100,7 +100,10 @@ func proxyErrorHandler(w http.ResponseWriter, r *http.Request, err error) {
 // answers 101 Switching Protocols, splices the two connections together as a
 // raw byte stream. That avoids decoding and re-encoding every frame, and keeps
 // subprotocols, extensions, close codes and message sizes intact.
-func (f *proxyFactory) forContainer(c *Container) *httputil.ReverseProxy {
+//
+// The returned handler also measures the upstream response time for the access
+// log (see upstreamTimer).
+func (f *proxyFactory) forContainer(c *Container) http.Handler {
 	target := &url.URL{Scheme: "http", Host: c.Addr.String()}
 
 	var hostOverride string
@@ -113,8 +116,8 @@ func (f *proxyFactory) forContainer(c *Container) *httputil.ReverseProxy {
 		headers = append(headers, [2]string{http.CanonicalHeaderKey(k), v})
 	}
 
-	return &httputil.ReverseProxy{
-		Transport:    f.transport,
+	return upstreamTimer{&httputil.ReverseProxy{
+		Transport:    timedTransport{f.transport},
 		BufferPool:   f.bufferPool,
 		ErrorHandler: proxyErrorHandler,
 		Rewrite: func(pr *httputil.ProxyRequest) {
@@ -139,6 +142,37 @@ func (f *proxyFactory) forContainer(c *Container) *httputil.ReverseProxy {
 				slog.Debug("rewriting url", "from", pr.In.URL.String(), "to", pr.Out.URL.String())
 			}
 		},
+	}}
+}
+
+// The upstream response time ($upstream_response_time in nginx) runs from the
+// moment the request is sent to the backend until the backend's response has
+// been fully relayed, i.e. it excludes time spent in rules (rate limiting, ...)
+// before proxying. For a WebSocket it covers the whole connection, as in nginx.
+//
+// timedTransport marks the start when the request is handed to the transport
+// and upstreamTimer the end when the reverse proxy returns. Both run on the
+// request's goroutine (ReverseProxy calls RoundTrip synchronously), so the
+// RouteInfo fields need no synchronization.
+type timedTransport struct {
+	http.RoundTripper
+}
+
+func (t timedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if ri := routeInfoFromContext(r.Context()); ri != nil && ri.upstreamStart.IsZero() {
+		ri.upstreamStart = time.Now()
+	}
+	return t.RoundTripper.RoundTrip(r)
+}
+
+type upstreamTimer struct {
+	proxy *httputil.ReverseProxy
+}
+
+func (u upstreamTimer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	u.proxy.ServeHTTP(w, r)
+	if ri := routeInfoFromContext(r.Context()); ri != nil && !ri.upstreamStart.IsZero() {
+		ri.upstreamTime = time.Since(ri.upstreamStart)
 	}
 }
 

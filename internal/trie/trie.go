@@ -116,6 +116,11 @@ func (n *Node[T]) GetString(key string) T {
 	}
 
 	if !current.set {
+		// current only exists because longer keys split here, so key itself was
+		// never inserted and the enclosing wildcard still applies.
+		if wild != nil && wild.set {
+			return wild.val
+		}
 		return defaultValue
 	}
 

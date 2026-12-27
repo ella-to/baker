@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -263,6 +265,32 @@ func BenchmarkAccessLog(b *testing.B) {
 		for pb.Next() {
 			rr.Body.Reset()
 			rr.Code = 0
+			mw.ServeHTTP(rr, req)
+		}
+	})
+}
+
+// BenchmarkAccessLogFile is BenchmarkAccessLog with a real file and many more
+// concurrent requests than CPUs, so it includes the cost of the write syscall
+// and of requests contending for the log.
+func BenchmarkAccessLogFile(b *testing.B) {
+	f, err := os.OpenFile(filepath.Join(b.TempDir(), "access.log"), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer f.Close()
+	mw := baker.AccessLog(f)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	b.SetParallelism(64)
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/users?active=true", nil)
+		req.Host = "api.example.com"
+		rr := httptest.NewRecorder()
+		for pb.Next() {
 			mw.ServeHTTP(rr, req)
 		}
 	})

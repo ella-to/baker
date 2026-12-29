@@ -77,6 +77,22 @@ func TestTrieWildcard(t *testing.T) {
 		assert.Equal(t, "api", tr.Get([]rune("/api/unknown")))
 		assert.Equal(t, "api", tr.Get([]rune("/api/users/123"))) // Falls back to wildcard
 	})
+
+	t.Run("wildcard fallback on a shared prefix", func(t *testing.T) {
+		// "/api/users" and "/api/orders" split at "/api/", a node that holds
+		// no value of its own.
+		tr := trie.New[string]()
+		tr.PutString("/*", "root")
+		tr.PutString("/api/users", "users")
+		tr.PutString("/api/orders", "orders")
+
+		assert.Equal(t, "root", tr.GetString("/api/"))
+		assert.Equal(t, "users", tr.GetString("/api/users"))
+		assert.Equal(t, "orders", tr.GetString("/api/orders"))
+
+		tr.DelString("/*")
+		assert.Equal(t, "", tr.GetString("/api/"))
+	})
 }
 
 func TestGetStringMatchesGet(t *testing.T) {

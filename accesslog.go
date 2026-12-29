@@ -41,24 +41,87 @@ import (
 //	    status 499 means the client went away before the backend answered.
 //
 // The returned middleware is safe to apply to several handlers (for example
-// the HTTP and HTTPS servers): all of them share out, and each line is written
-// with a single Write call.
+// the HTTP and HTTPS servers): all of them share out. Writes to out are never
+// concurrent and always carry whole lines; lines that arrive while a write is
+// in progress are batched into the next one.
 func AccessLog(out io.Writer) func(http.Handler) http.Handler {
-	w := &lockedWriter{w: out}
+	w := newBatchWriter(out)
 	return func(next http.Handler) http.Handler {
 		return &accessLogHandler{next: next, out: w}
 	}
 }
 
-type lockedWriter struct {
-	mu sync.Mutex
-	w  io.Writer
+// maxPendingLog bounds the bytes queued behind a slow log destination. Once it
+// is reached, requests wait for the destination instead of using more memory.
+const maxPendingLog = 256 << 10
+
+// batchWriter serializes writes to w without making requests queue on a lock
+// that is held across a write syscall. An uncontended Write goes straight to w.
+// A Write that finds another one in progress only appends to pending, which a
+// background goroutine then writes out in as few calls as possible.
+type batchWriter struct {
+	w io.Writer
+
+	mu      sync.Mutex
+	drained sync.Cond // signaled when pending has been taken or busy cleared
+	busy    bool      // a goroutine is writing to w
+	pending []byte
+	spare   []byte // recycled backing array for pending
 }
 
-func (l *lockedWriter) Write(p []byte) (int, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.w.Write(p)
+func newBatchWriter(w io.Writer) *batchWriter {
+	b := &batchWriter{w: w}
+	b.drained.L = &b.mu
+	return b
+}
+
+func (b *batchWriter) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	for b.busy && len(b.pending) >= maxPendingLog {
+		b.drained.Wait()
+	}
+	if b.busy {
+		b.pending = append(b.pending, p...)
+		b.mu.Unlock()
+		return len(p), nil
+	}
+	b.busy = true
+	b.mu.Unlock()
+
+	defer b.release()
+	return b.w.Write(p)
+}
+
+// release ends the caller's turn as the writer, handing any lines queued in
+// the meantime to a goroutine so no request pays for the lines of others.
+func (b *batchWriter) release() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.pending) > 0 {
+		go b.drain()
+		return
+	}
+	b.busy = false
+	b.drained.Broadcast()
+}
+
+func (b *batchWriter) drain() {
+	b.mu.Lock()
+	for len(b.pending) > 0 {
+		batch := b.pending
+		b.pending = b.spare[:0]
+		b.spare = nil
+		b.drained.Broadcast()
+		b.mu.Unlock()
+
+		_, _ = b.w.Write(batch)
+
+		b.mu.Lock()
+		b.spare = batch
+	}
+	b.busy = false
+	b.drained.Broadcast()
+	b.mu.Unlock()
 }
 
 type accessLogHandler struct {

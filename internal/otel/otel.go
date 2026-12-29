@@ -30,11 +30,13 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/propagation"
 
 	"ella.to/baker"
 	otelella "ella.to/otel"
 	otelconfig "ella.to/otel/config"
 	otelhttp "ella.to/otel/http"
+	oteltrace "ella.to/otel/trace"
 )
 
 const (
@@ -140,6 +142,27 @@ func NewHandler(next http.Handler, opts ...Option) http.Handler {
 	return otelhttp.NewHandler(h, httpOpts...)
 }
 
+// Disabled reports whether telemetry is turned off (ELLA_OTEL_DISABLED).
+func Disabled() bool {
+	return otelconfig.FromEnv().Disabled
+}
+
+// NewDisabledHandler is the counterpart of NewHandler for when telemetry is
+// disabled. It skips the span and metric bookkeeping that no-op providers would
+// discard anyway, and keeps the one visible effect: a request that carries a
+// valid traceparent gets its trace id back as the X-Trace-Id response header.
+func NewDisabledHandler(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(r.Header["Traceparent"]) > 0 {
+			ctx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+			if id := oteltrace.IDFromContext(ctx); id != "" {
+				w.Header().Set(otelhttp.TraceIDHeader, id)
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 type metricAttrKey struct {
 	host   string
 	method string
@@ -160,7 +183,7 @@ type metricsMiddleware struct {
 	requests      metric.Int64Counter
 	errors        metric.Int64Counter
 	duration      metric.Float64Histogram
-	attrCache     sync.Map // metricAttrKey -> metric.MeasurementOption
+	attrCache     sync.Map // metricAttrKey -> *metricOpts
 	attrCacheSize atomic.Int64
 }
 
@@ -195,32 +218,42 @@ func newMetricsMiddleware(next http.Handler) *metricsMiddleware {
 	return &metricsMiddleware{next: next, requests: requests, errors: errors, duration: duration}
 }
 
-func (m *metricsMiddleware) metricAttrOpt(host, method, route string, status int) metric.MeasurementOption {
-	if route != "unmatched" {
-		key := metricAttrKey{host: host, method: method, route: route, status: status}
-		if v, ok := m.attrCache.Load(key); ok {
-			return v.(metric.MeasurementOption)
-		}
-		opt := metric.WithAttributeSet(attribute.NewSet(
-			attribute.String("http.host", host),
-			attribute.String("http.method", method),
-			attribute.String("http.route", route),
-			attribute.String("http.status_code", statusCodeString(status)),
-		))
-		if m.attrCacheSize.Load() < maxCachedAttrSets {
-			if _, loaded := m.attrCache.LoadOrStore(key, opt); !loaded {
-				m.attrCacheSize.Add(1)
-			}
-		}
-		return opt
-	}
+// metricOpts holds the prebuilt option slices for one attribute set, so
+// recording a measurement does not allocate a variadic slice per call.
+type metricOpts struct {
+	add    []metric.AddOption
+	record []metric.RecordOption
+}
 
-	return metric.WithAttributeSet(attribute.NewSet(
+func newMetricOpts(host, method, route string, status int) *metricOpts {
+	attrs := metric.WithAttributeSet(attribute.NewSet(
 		attribute.String("http.host", host),
 		attribute.String("http.method", method),
 		attribute.String("http.route", route),
 		attribute.String("http.status_code", statusCodeString(status)),
 	))
+	return &metricOpts{
+		add:    []metric.AddOption{attrs},
+		record: []metric.RecordOption{attrs},
+	}
+}
+
+func (m *metricsMiddleware) metricOpts(host, method, route string, status int) *metricOpts {
+	if route == "unmatched" {
+		return newMetricOpts(host, method, route, status)
+	}
+
+	key := metricAttrKey{host: host, method: method, route: route, status: status}
+	if v, ok := m.attrCache.Load(key); ok {
+		return v.(*metricOpts)
+	}
+	opts := newMetricOpts(host, method, route, status)
+	if m.attrCacheSize.Load() < maxCachedAttrSets {
+		if _, loaded := m.attrCache.LoadOrStore(key, opts); !loaded {
+			m.attrCacheSize.Add(1)
+		}
+	}
+	return opts
 }
 
 func (m *metricsMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -254,13 +287,13 @@ func (m *metricsMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		route = "unmatched"
 	}
 
-	attrs := m.metricAttrOpt(r.Host, r.Method, route, status)
+	opts := m.metricOpts(r.Host, r.Method, route, status)
 
-	m.requests.Add(ctx, 1, attrs)
+	m.requests.Add(ctx, 1, opts.add...)
 	if status >= 500 {
-		m.errors.Add(ctx, 1, attrs)
+		m.errors.Add(ctx, 1, opts.add...)
 	}
-	m.duration.Record(ctx, time.Since(start).Seconds(), attrs)
+	m.duration.Record(ctx, time.Since(start).Seconds(), opts.record...)
 }
 
 type statusRecorder struct {

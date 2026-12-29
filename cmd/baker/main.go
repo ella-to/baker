@@ -84,7 +84,11 @@ https://ella.to/baker
 
 	// The access log is the outermost layer so it records every request,
 	// including unmatched ones, with the final status and byte counts.
-	handler := accessLog(bakerotel.NewHandler(srv))
+	instrument := func(h http.Handler) http.Handler { return bakerotel.NewHandler(h) }
+	if bakerotel.Disabled() {
+		instrument = bakerotel.NewDisabledHandler
+	}
+	handler := accessLog(instrument(srv))
 
 	if acmeEnable {
 		slog.InfoContext(
